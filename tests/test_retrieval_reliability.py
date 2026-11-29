@@ -299,6 +299,23 @@ class RetrievalReliabilityTest(unittest.TestCase):
                                               max_chars=limit, evidence_paths=(str(self.base / "outside.py"),)))
         self.assertEqual(before, fingerprint())
 
+    def test_omitted_entities_carry_titles_for_relevance_triage(self):
+        # 收尾反查命中超过 5 条时，Agent 只能靠省略样本判断是否补读：标题必须随样本返回。
+        for index in range(7):
+            self.write(knowledge_id=f"shared-{index}", title=f"共享写入模块规则 {index}",
+                       body="neutral", evidence=("src/shared/writer.py:L1",))
+        result = self.read(profile="adaptive", evidence_paths=("src/shared/writer.py",))
+        self.assertEqual(5, len(result["current_context"]))
+        omitted = result["omitted_entities"]
+        self.assertEqual(2, len(omitted))
+        self.assertFalse(result["omitted_samples_truncated"])
+        returned = {item["knowledge_id"] for item in result["current_context"]}
+        for sample in omitted:
+            self.assertEqual({"knowledge_id", "title", "path"}, set(sample))
+            self.assertNotIn(sample["knowledge_id"], returned)
+            self.assertEqual(f"共享写入模块规则 {sample['knowledge_id'].split('-')[1]}", sample["title"])
+        self.assert_budget(result, 20000)
+
     def test_invalid_evidence_only_uses_same_budget_without_scanning_pages(self):
         self.write()
         result = self.read(evidence_paths=(str(self.base / "outside.py"),), max_chars=1)

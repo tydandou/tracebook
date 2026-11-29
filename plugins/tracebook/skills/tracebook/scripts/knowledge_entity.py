@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 
+from .evidence_fingerprint import FIELD as FINGERPRINT_FIELD, capture_fingerprints, render_fingerprints
 from .locking import file_lock
 from .knowledge_schema import LIFECYCLE_STATUSES
 from .project_registry import ProjectRecord, project_lock_name
@@ -111,7 +112,9 @@ def _front(content: str) -> dict[str, str]:
     return values
 
 
-def _event_id(path: Path, request: object) -> str:
+def _event_id(path: Path, request: object, fingerprints: dict[str, str]) -> str:
+    """内容事件 ID。证据指纹参与计算：代码变了之后重复提交同样的结论，代表按新代码
+    重新确认，会产生新版本并更新指纹；代码没变时重复提交仍被跳过。"""
     payload = {
         "path": path.as_posix(), "operation": getattr(request, "operation"),
         "knowledge_id": getattr(request, "knowledge_id"), "title": getattr(request, "title"),
@@ -119,6 +122,8 @@ def _event_id(path: Path, request: object) -> str:
         "status": _status(getattr(request, "status", "current")),
         "replacement": getattr(request, "replacement_knowledge_id", None),
     }
+    if fingerprints:
+        payload["fingerprints"] = fingerprints
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
@@ -127,7 +132,16 @@ def _section(request: object, event_id: str) -> str:
     return f"{getattr(request, 'body').strip()}\n\nEvidence:\n{evidence}\n\n<!-- tracebook:event:{event_id} -->"
 
 
-def _render(record: ProjectRecord, request: object, today: date, version: int, created: str, history: str, event_id: str) -> str:
+def _render(
+    record: ProjectRecord,
+    request: object,
+    today: date,
+    version: int,
+    created: str,
+    history: str,
+    event_id: str,
+    fingerprints: dict[str, str],
+) -> str:
     status = _status(getattr(request, "status", "current"))
     project = record.identity if getattr(request, "scope") == "project" else "null"
     replacement = getattr(request, "replacement_knowledge_id", None) or "null"
@@ -135,7 +149,9 @@ def _render(record: ProjectRecord, request: object, today: date, version: int, c
         "---", "schema_version: 2", f"type: {getattr(request, 'kind')}", f"scope: {getattr(request, 'scope')}",
         f"project: {project}", f"knowledge_id: {getattr(request, 'knowledge_id')}", f"title: {getattr(request, 'title').strip()}",
         f"status: {status}", f"version: {version}", f"created: {created}", f"updated: {today.isoformat()}",
-        f"replacement_knowledge_id: {replacement}", "---", "", f"# {getattr(request, 'title').strip()}", "", "## Current", "",
+        f"replacement_knowledge_id: {replacement}",
+        *([f"{FINGERPRINT_FIELD}: {render_fingerprints(fingerprints)}"] if fingerprints else []),
+        "---", "", f"# {getattr(request, 'title').strip()}", "", "## Current", "",
         _section(request, event_id), "", "## History", "",
     ]
     return "\n".join(fields) + (history.strip() + "\n" if history.strip() else "")
@@ -216,14 +232,27 @@ def _log(current: str, request: object, event_id: str, today: date) -> str:
     return current.rstrip() + "\n\n" + entry
 
 
-def capture_entity(root: Path, record: ProjectRecord, request: object, today: date) -> EntityResult:
+def capture_entity(
+    root: Path,
+    record: ProjectRecord,
+    request: object,
+    today: date,
+    source_root: Path | None = None,
+) -> EntityResult:
+    """写入一个 schema-v2 实体。
+
+    ``source_root`` 是证据路径所在的业务仓库根；给出时为 Current 证据记录内容指纹，
+    供健康检查判断引用的代码是否变化。不给出时不记录指纹，检查会把这些证据报告为
+    ``evidence_baseline_missing``。
+    """
     validate_request(request)
     path = entity_path(root, record, request)
     index = _index_path(root, record, getattr(request, "scope"))
     lock = project_lock_name(record) if getattr(request, "scope") == "project" else getattr(request, "scope")
     with file_lock(root, lock, operation="capture"):
         current = path.read_text(encoding="utf-8") if path.exists() else ""
-        event_id = _event_id(path.relative_to(root), request)
+        fingerprints = capture_fingerprints(source_root, getattr(request, "evidence", ()))
+        event_id = _event_id(path.relative_to(root), request, fingerprints)
         if event_id in EVENT.findall(current):
             return EntityResult((), (), True, event_id)
         exists = bool(current)
@@ -288,7 +317,7 @@ def capture_entity(root: Path, record: ProjectRecord, request: object, today: da
                     "replacement_knowledge_id",
                     f"must reference Current knowledge; found {replacement_status or 'missing status'}",
                 )
-        rendered = _render(record, request, today, version, created, history, event_id)
+        rendered = _render(record, request, today, version, created, history, event_id, fingerprints)
         updates = {path: rendered, index: _index_content(root, index, path, getattr(request, "title").strip())}
         if getattr(request, "scope") == "project":
             project = root / record.relative_path

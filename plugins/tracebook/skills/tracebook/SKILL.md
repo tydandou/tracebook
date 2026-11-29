@@ -26,6 +26,7 @@ python "$SKILL_DIR/scripts/tracebook_runner.py" context-read-path \
 
 # 3. After the task, once per knowledge item that passes the write gate.
 #    Wrap UTF-8 as an integrity-checked ASCII envelope; never write a temp file.
+#    --check runs the post-write health check in the same call.
 {
   python "$SKILL_DIR/scripts/tracebook_request_envelope.py" --request - <<'JSON'
 {
@@ -39,7 +40,7 @@ python "$SKILL_DIR/scripts/tracebook_runner.py" context-read-path \
 }
 JSON
 } | python "$SKILL_DIR/scripts/tracebook_runner.py" capture \
-  --root "$ROOT" --cwd "$CWD" --request - --today "$(date +%F)"
+  --root "$ROOT" --cwd "$CWD" --request - --today "$(date +%F)" --check
 ```
 
 On Windows PowerShell 5.1 or 7, put the same JSON in a here-string and pipe
@@ -51,7 +52,7 @@ pipeline. A request with high-confidence lossy-text markers is rejected before
 project resolution; use `--allow-suspicious-encoding` only for intentional
 ASCII question-mark runs or replacement-marker text.
 
-Then verify the write with `check` (see Verify Knowledge Writes). For a complete
+Its response includes the write and its `check` (see Verify Knowledge Writes). For a complete
 capture → immediate user summary → check → conditional audit → final review
 sequence, read the [closeout workflow](references/closeout-workflow.md) and use
 the packaged [executable example](examples/verify_capture.py) with the retained
@@ -59,6 +60,13 @@ capture response. It preserves separate write/check/audit results and never
 replays capture. The block above
 settles only which command to run; the sections below govern when each step
 applies and what may be captured.
+
+Every runner command prints one compact UTF-8 JSON object on stdout. Read that
+output as it is returned. Do not truncate it with `head`, re-print it, or parse
+it with an ad-hoc script: in real sessions that post-processing, not the
+runner, caused most failed Tracebook calls (missing keys, cut-off JSON, console
+encoding errors). Extract a single documented key only when a following
+command needs its value, such as a new `system_id`.
 
 ## Hard Boundaries
 
@@ -123,17 +131,22 @@ new, outside the current repository, or of uncertain relevance is not valid.
 ## Load Knowledge Before Engineering Work
 
 For nontrivial software-repository work, default to this read phase even when
-the user did not explicitly request Tracebook. Read the external root
-`AGENTS.md`, global health overview, current project index, project status,
-and the current project's `health-status.md` in this order. The global overview
-retains every scope's risk, dates and counts; its `Issues` column counts generated
-findings and `Details` links to full scope reports. Always read the current
-project's full health page, including manual notes. Follow other scope links only
-when the task explicitly includes those scopes or requests a global health review.
-The overview is persisted state, not a fresh check or a cross-scope atomic snapshot;
-its legacy top fields are not global totals. Existing verbose overviews remain
-readable and become compact at the next authorized health rebuild, never during
-preflight/context reads. Then select only documents relevant to the task.
+the user did not explicitly request Tracebook. The opening read is two calls:
+`preflight`, then `context-read-path`. The `read_paths` that `preflight` returns
+are read on demand, not by default:
+
+- the external root `AGENTS.md` before the first capture in a session, or when
+  a root rule is in question;
+- the project `index.md` when there is no concrete search key, or when a
+  structured read returned nothing useful;
+- `project-status.md` when the task asks about recent changes or ongoing work;
+- the project `health-status.md`, including manual notes, and the global health
+  overview when the task concerns knowledge health, an audit, a stale or
+  missing source, or a finding a read just reported.
+
+The global overview is persisted state, not a fresh check; follow other scope
+links only for an explicitly scoped task or a global health review. Then select
+only documents relevant to the task.
 Repository-local design documents are task input even when they are ignored or
 untracked by Git. Discover relevant project documents from the filesystem, not
 from `git ls-files` or an ignore-aware file list alone. Use each document's
@@ -154,8 +167,8 @@ PowerShell, Bash, and Zsh; check stderr and the file list when completeness matt
 Do not load the knowledge root's own complete logs, raw material, archive
 directories, or `99-archive` without a tracing, audit, deep-health, or
 explicit-user reason. This bounds what is read out of the knowledge base; a log
-the user supplies for analysis is task input and is unaffected. After the
-minimal read set, call `tracebook_runner.py context-read-path --cwd
+the user supplies for analysis is task input and is unaffected. After
+`preflight`, call `tracebook_runner.py context-read-path --cwd
 <project-root> --profile adaptive --query <task text>` and read only the returned schema-v2
 authority pages. It returns the last committed project snapshot without
 blocking on a same-project writer. A `PROJECT_ACTIVATION_REQUIRED` response
@@ -163,131 +176,55 @@ means the target has not been registered and must be activated with `resolve`
 before project context can be read. Context failure must be reported and may
 fall back to index navigation; do not pretend a structured search succeeded.
 Retrieval matches literal tokens (CJK bigrams, whole English words and identifier
-components), with complete identifiers prioritized below explicit Current evidence
-paths and exact knowledge IDs. A whole hyphenated query does not expand into its
-generic components; use a component explicitly when needed. Identifier matches
-do not establish business applicability. There is no stemming or synonym inference,
-so prefer words that actually appear in the knowledge —
-if a query returns nothing, retry with terms from the project index or an exact
-`knowledge_id` rather than a paraphrase.
+components) with no stemming or synonyms, so query with words that appear in the
+knowledge; if a query returns nothing, retry with terms from the project index or
+an exact `knowledge_id` rather than a paraphrase. Identifier matches do not
+establish business applicability.
 
-The adaptive opening profile searches Current first. Only when that query has
+The adaptive opening profile returns at most 5 entities by default; truncated
+results list the rest by `knowledge_id` and `title` in `omitted_entities` for a
+follow-up `--knowledge-id` read. It searches Current first. Only when that query has
 zero eligible Current matches does it use History to discover an entity, and it
 still returns the selected Current/as-of version without attaching History by
 default. Check `adaptive_history_fallback`, `match_source`, and
 `matched_version`; adaptive does not infer synonyms, judge relevance, widen
-scope, or replace the explicit audit required for historical analysis.
-
-When the task asks about history, versions, changes, Git commits, code
-evolution, regression, or why a decision changed, use `--profile audit` before
-concluding. It can discover eligible entities through old terms in History,
-but returns the selected Current version with `match_source` and `matched_version`.
-`--include-history` alone only attaches history to entities already found.
-A current-worktree `git
-status` or `git diff` check does not require History unless historical context
-is requested. Audit is still bounded and local; it does not widen the selected
-project or system scope.
+scope, or replace the explicit audit required for historical analysis. For
+history, versions, changes, commits, regressions, or why a decision changed, use
+`--profile audit` before concluding; `--include-history` alone only attaches
+history to entities already found.
 
 An empty, truncated, or merely related result is not enough to establish a
-conclusion. Use a concrete new key for bounded follow-up and read the complete
-Current body and evidence of decisive entities with `--knowledge-id <id>
---full-content`. This remains a lock-free snapshot read and never silently clips
-the body. Check result/omission counts; compare `read_snapshots` and versions when
-combining reads. A 500-character `excerpt` is a discovery aid, not a full fact.
-Shared domain/pattern pages retain their existing authority-read semantics;
-project snapshot provenance does not claim a cross-scope atomic snapshot.
-Follow [retrieval timing rules](references/retrieval-timing-rules.md) for when to
-broaden the search to History and when to stop.
+conclusion: read decisive entities in full with `--knowledge-id <id>
+--full-content`, because a 500-character `excerpt` is a discovery aid, not a full
+fact. To find knowledge backed by a source file from a stack trace or log, pass
+`--evidence-path <path>` once per file; formal `## Current` evidence matches are
+marked `evidence_match: true` and ranked first.
 
-To find knowledge from a source file — a path in a stack trace or a log the user
-supplied — pass `--evidence-path <repo-relative-or-project-absolute path>`,
-repeating it per file, with or without `--query`. Entities listing that file as
-formal `## Current` evidence are marked `evidence_match: true` and ranked first;
-a prose mention or a History reference never earns that mark. It requires exactly
-one project at the current snapshot, so `--scope domain/pattern/all` and `--as-of`
-are rejected, and at least one of `--query` or `--evidence-path` must be non-empty.
+The opening read is not the only retrieval. Query again whenever a new file path,
+identifier, or `knowledge_id` is in hand, and treat a retrieved conclusion that
+contradicts a log or the current source as a finding rather than as truth. Follow
+[retrieval timing rules](references/retrieval-timing-rules.md) for follow-up
+budgets, History, and when to stop.
 
-The opening read is not the only retrieval. Query again whenever you judge it
-useful, most often once a new file path, identifier, or `knowledge_id` is in
-hand, and treat a retrieved conclusion that contradicts a log or the current
-source as a finding rather than as truth. Follow
-[retrieval timing rules](references/retrieval-timing-rules.md).
+## Related Projects and System Relations
 
-## Read Related Projects Deliberately
+Start with the active project. Read a related project only when the task depends
+on its interface, service, or shared contract, or when a specific information gap
+needs its evidence; identify it from `preflight` relations plus source,
+configuration, logs, or verified knowledge, and use `project-search` when its ID
+is unknown. Read it with the lock-free `context-read --root <external-root>
+--project-id <project-id> --profile adaptive --query <concrete-key>`. Results keep
+their source project; never scan all registered projects. Use `--profile
+reference` only when the user asks to reuse an existing project's architecture.
 
-Start with the active project. For feature work or debugging, also read a related
-project when the task depends on its interface, service, or shared contract, or
-when a specific information gap requires that project's evidence. The user need
-not name it again when task evidence identifies the dependency, its registered
-identity is unambiguous, and the read is within the permitted task scope. A local
-hit does not establish that the execution context is complete.
+Register a system relation yourself only when both projects are already
+registered, the link is a stable delivery dependency, and its direction and kind
+are unambiguous; otherwise do nothing and do not ask. Report a created relation
+in the final task report.
 
-Use the members and directed relations returned by `preflight`, plus current
-source, configuration, logs, or verified knowledge, to identify the provider.
-Use `project-search --root <external-root> --query <name-or-id>` when its stable
-ID is unknown. Then use the lock-free `context-read --root <external-root>
---project-id <project-id> --profile adaptive --query <concrete-key>`; repeat
-`--project-id` only for the projects needed by this question. Results retain
-their source project. Selection is an Agent decision; the engine does not infer
-dependencies or widen the query scope.
-
-Use `--profile reference` only when the user asks to reuse an existing
-project's architecture for a new project. Before that target is activated, use
-`context-read --root <external-root> --project-id <source-project-id>
---profile reference --query <task text>`; it has no `--cwd` and must not
-initialize or register the target. It returns architecture, module, and
-decision knowledge from explicitly selected source projects and excludes
-file-level source maps, incidents, and routine change history. Never infer a
-reference source from the current workspace alone.
-
-If the task needs a whole registered system, `context --cwd <project-root>
---system-id <system-id>` includes the cwd project and that system's recorded
-members; it is a maintenance-capable command, not the lock-free read path above.
-A relation alone is not a reason to read every member. If the provider or allowed
-scope remains ambiguous, clarify that specific gap rather than guessing. Follow
-[cross-project reading rules](references/cross-project-reading-rules.md) for
-selection, and [retrieval timing rules](references/retrieval-timing-rules.md) for
-full reads, shared budgets, and stopping. Do not scan all registered projects.
-
-## Register a System Relation When the Link Is Structural
-
-Create the relation yourself, without waiting for the user to ask for it, when
-all three hold:
-
-1. both projects are already registered (`preflight` or `project-search`
-   confirms this — never register a project just to relate it);
-2. the link is a stable delivery dependency, not a passing reference. A task
-   that captured durable knowledge into both projects is the strongest signal;
-   a `check` report may also raise `system_relation_candidate` when one
-   project's evidence points into the other's repository;
-3. the direction and the relation kind are unambiguous from the task, because
-   the runner does not validate `--kind` — you are asserting the semantics.
-
-If any of the three fails, do nothing: do not create a system, do not ask, and
-do not guess a relation. Incidental mentions, one-off debugging, and a
-documentation example that merely names another repository are not relations.
-
-```bash
-SYS=$(python "$SKILL_DIR/scripts/tracebook_runner.py" system-create \
-  --root "$ROOT" --name "<system name>" \
-  | python -c "import sys,json;print(json.load(sys.stdin)['system']['system_id'])")
-
-for P in "<project-id-a>" "<project-id-b>"; do
-  python "$SKILL_DIR/scripts/tracebook_runner.py" system-bind-project \
-    --root "$ROOT" --system-id "$SYS" --project-id "$P"
-done
-
-# One call per direction; state both when each side constrains the other.
-python "$SKILL_DIR/scripts/tracebook_runner.py" system-relate --root "$ROOT" \
-  --system-id "$SYS" --source-project-id "<project-id-a>" \
-  --target-project-id "<project-id-b>" --kind designs
-python "$SKILL_DIR/scripts/tracebook_runner.py" system-relate --root "$ROOT" \
-  --system-id "$SYS" --source-project-id "<project-id-b>" \
-  --target-project-id "<project-id-a>" --kind implements
-```
-
-Report the system name and both relations in the final task report: this is a
-durable structural change to the knowledge base.
+Read [cross-project reading rules](references/cross-project-reading-rules.md)
+before any of these steps: it holds the selection rules, the `reference` and
+system-context commands, and the relation commands.
 
 Follow [reading rules](references/reading-rules.md) for selection and length
 limits. Load these references only when their rule applies:
@@ -326,6 +263,31 @@ affected `knowledge_id` and evaluate the write gate again. A release entity is
 created or revised only after its final tag target, verification results, and
 published state are known. Preserve an earlier verified event in History; do not
 rewrite it as though it never occurred.
+
+When the task modified files in the current repository, reverse-query them
+once before evaluating the write gate: `context-read-path --profile adaptive`
+with one `--evidence-path` per modified file and no `--query`. Compare each
+`evidence_match: true` Current entity with this task's diff. Revise it from its
+returned `version` only when its conclusion no longer holds; read an
+`omitted_entities` item by `--knowledge-id` only when its `title` relates to the
+change. If `omitted_samples_truncated` is true, some matches were not listed at
+all: repeat the lookup with one `--evidence-path` per call. When a matched
+entity cites line ranges in a file the diff changed, confirm the cited lines
+still hold what the conclusion relies on; if they moved, revise the evidence to
+the new range even when the conclusion itself is unchanged. List the checked IDs
+and outcomes in the final report. This lookup is how a task finds knowledge its
+own edits may have outdated before any check runs. To re-confirm an unchanged
+conclusion against changed code, revise it with the same content: capture
+records fresh fingerprints.
+
+That lookup covers only the current project. When the task changed something
+other services consume — a route, request or response field, message schema, or
+shared configuration key — and `preflight` lists related projects, run one
+`context-read --project-id <related-id>` per directly related project with the
+pre-change identifier as `--query`. Report hits as consumer knowledge that may be
+affected; revise another project's entity only after verifying its source, and
+otherwise name it as unverified in the final report. Health checks cannot flag
+this: each project's evidence lives in its own repository.
 
 A revise records a material change to the durable entity: its conclusion,
 governed evidence, title, or lifecycle facts. New evidence warrants a revise
@@ -390,7 +352,10 @@ runner generates it and echoes it in the capture response and as a
 request — an `event_id` field is rejected as unknown.
 Never submit raw transcripts, complete logs, temporary answers, or an
 unverified inference as a capture. Use `status: current` with an `evidence`
-list for confirmed knowledge. Use `status: pending` for a durable item that is
+list for confirmed knowledge. Write file evidence as a relative `path`,
+`path:L12` or `path:L12-L40`, one entry per range; put any other locator (a
+spreadsheet sheet and row, a document section, a log excerpt, a query) in a
+`command:` or `human:` entry, since capture rejects other suffixes. Use `status: pending` for a durable item that is
 confirmed to exist but not yet verified or resolved — a known open risk or
 awaited acceptance, not an evidence-poor guess; it may have an empty `evidence`
 list. Use
@@ -438,8 +403,16 @@ it to the user verbatim in the next user-facing message. Do not defer it to
 the Final Task Report, paraphrase it, or omit it: this confirms a file write
 that has already occurred on the user's system.
 
-Then run `check`, repeating `--changed` for every capture `changed_paths` item
-and `--new-path` for every `new_paths` item, and consume its structured JSON:
+With `--check`, as in Quick Start, capture runs this health check itself right
+after the write and returns it as `check`: `state: completed` carries the same
+`check_type` and `findings` as a separate check, so no further check
+call is needed. `state: not_run` means the capture was skipped. `state: failed`
+means the write is committed but its check did not complete: report that, do not
+retry capture, and run the standalone check below.
+
+Without `--check`, or after a failed inline check, run `check`, repeating
+`--changed` for every capture `changed_paths` item and `--new-path` for every
+`new_paths` item, and consume its structured JSON:
 
 ```bash
 python "$SKILL_DIR/scripts/tracebook_runner.py" check --root "$ROOT" --cwd "$CWD" \
@@ -447,24 +420,42 @@ python "$SKILL_DIR/scripts/tracebook_runner.py" check --root "$ROOT" --cwd "$CWD
   --changed "<changed_paths item>" --new-path "<new_paths item>"
 ```
 
-Use `findings` for deterministic automation and `report` for the human-readable
-Markdown view. They describe the same check or audit result; neither authorizes
+`check` returns structured `findings` only; its Markdown view is persisted on the
+health page. `audit` returns both `findings` and a Markdown `report` describing
+the same result, plus `check` for the full check it runs. Neither authorizes
 automatic edits to authority pages.
 
-With `--source-root`, the report's `Review Candidates` section flags Current
-knowledge whose evidence files are missing (`source_missing`, strong), changed
-after the knowledge was last updated (`source_mtime_newer`, advisory), or
-resolve outside the source root (`source_outside_root`, strong). Add
+With `--source-root`, the report's `Review Candidates` section compares Current
+evidence with the content fingerprints capture records, not file modification
+times. It flags evidence files that are missing (`source_missing`, strong),
+cited lines whose content changed (`evidence_content_changed`, strong), a cited
+line past the file's end (`evidence_line_out_of_range`, strong), or paths
+outside the source root (`source_outside_root`, strong). Cited lines that only
+moved are `evidence_line_shifted` (advisory, with the new range); a changed file
+cited without lines is `source_content_changed` (advisory); evidence with no
+fingerprint to compare is `evidence_baseline_missing` (advisory). Advisory
+candidates never raise the risk level. Add
 `--review-after-days N` (N > 0) to also flag knowledge not updated in N days
 (`review_age_exceeded`, advisory). These are review prompts, not proof a fact is
-wrong — verify against evidence before changing any status.
+wrong — verify against evidence before changing any status. With `--changed`,
+including `capture --check`, `review_candidates` lists only the changed pages'
+own candidates and `review_candidate_counts` counts the project's candidates by
+reason; the full list is in a check without `--changed`. The health page and
+health log list strong candidates one per line and count advisory ones by reason.
+`status: pending` entities are a lifecycle state, not a defect: they appear as
+one advisory count (`findings.pending_entities`) and never raise the risk level.
+A check returning `check_type: Local` (no `--changed` and no Regular or Deep
+trigger) persists nothing, so the health page keeps its earlier risk level.
 
-When `check_type: Deep` is returned, do not treat it as a completed Deep check.
-Run `$SKILL_DIR/scripts/tracebook_runner.py audit` with the same `--root`,
-`--cwd`, `--today`, and `--source-root` values, plus the same scope supplied to
-check as `--scope`. Its fact, source, root-cause, and status candidates require
-human review before they become durable conclusions. Do not let either command
-modify business code.
+When `check_type: Deep` is returned, do not treat it as a completed Deep check;
+it records a Regular check only. Run `$SKILL_DIR/scripts/tracebook_runner.py audit`
+with the same `--root`, `--cwd`, `--today`, and `--source-root` values, plus the
+same scope supplied to check as `--scope`. Audit also reruns the full check and
+the health page keeps both results; its `check.findings.review_candidates` lists
+strong candidates only. Its fact, source, root-cause, and status candidates,
+drawn from current entities' `## Current` sections and from non-entity pages,
+require human review before they become durable conclusions. Do not let either
+command modify business code.
 
 ## Final Task Report
 

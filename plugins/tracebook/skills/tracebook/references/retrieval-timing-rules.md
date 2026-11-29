@@ -44,9 +44,12 @@ provider for that gap; match counts and scores are not completeness judgments.
   audit. A History hit discovers an eligible entity; read its selected
   version, not the historical match as today's fact. Preserve project/kind/status
   filters. Never automatically search all projects or resurrect retired entities.
-- Read a few decisive entities with knowledge-id and full-content. If read_snapshots
+- Read a few decisive entities with knowledge-id and full-content; it is a
+  lock-free snapshot read that never silently clips the body. If read_snapshots
   or versions changed between queries, reassess using the new complete version;
-  do not splice incompatible read generations into one claimed fact.
+  do not splice incompatible read generations into one claimed fact. Audit stays
+  bounded and local, and a current-worktree `git status` or `git diff` check does
+  not require History unless historical context is requested.
   Before an excerpt determines the provider or closes an information gap, read
   its complete body and evidence. An excerpt missing a dependency does not prove
   that no dependency exists. Keep the owning project selected for the full read
@@ -74,6 +77,9 @@ change-status only for a verified replacement, never merely because it is newer.
 
 - A stack trace or backend log resolves to a set of source files: reverse-query
   them with `--evidence-path` (see below).
+- The task modified repository files: before evaluating the write gate,
+  reverse-query those files once with `--profile adaptive` and compare the
+  `evidence_match: true` entities with the diff (see the SKILL write-gate rules).
 - Reading code surfaces an unfamiliar module, class, or function name: query
   that identifier. This is when prior knowledge is most likely to exist and
   least likely to be remembered.
@@ -90,9 +96,12 @@ The order matters, because the retrieval keys do not exist until step 2 is done:
 2. Resolve it to concrete source files in the current repository.
 3. Reverse-query those files: `context-read-path --evidence-path <path>`,
    repeating the flag per file. Only entities listing a file as formal `Current`
-   evidence are marked `evidence_match: true`. Without `--query` the result set
+   evidence are marked `evidence_match: true`; a prose mention or a History
+   reference never earns that mark. Without `--query` the result set
    holds those matches only; adding `--query` also returns query hits marked
    `evidence_match: false`, so filter on that field for the reverse set alone.
+   It requires exactly one project at the current snapshot, so `--scope
+   domain/pattern/all` and `--as-of` are rejected.
 4. Only then conclude a root cause.
 
 Step 3 happens after the opening read, mid-task. Skipping it because "the read

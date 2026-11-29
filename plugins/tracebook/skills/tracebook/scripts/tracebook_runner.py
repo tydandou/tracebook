@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass, fields
 from datetime import date
 import json
@@ -20,6 +21,7 @@ if __package__ in (None, ""):
     from scripts.check_knowledge import (
         CheckReport,
         DeepAuditReport,
+        ReviewCandidate,
         _check_pages,
         _load_page_contents,
         _trigger,
@@ -28,6 +30,7 @@ if __package__ in (None, ""):
     )
     from scripts.context_search import context as build_context
     from scripts.errors import TracebookError, error_payload
+    from scripts.evidence_migration import migrate_project
     from scripts.health_state import (
         finish_health_persistence,
         load_scope_state,
@@ -67,6 +70,7 @@ else:
     from .check_knowledge import (
         CheckReport,
         DeepAuditReport,
+        ReviewCandidate,
         _check_pages,
         _load_page_contents,
         _trigger,
@@ -75,6 +79,7 @@ else:
     )
     from .context_search import context as build_context
     from .errors import TracebookError, error_payload
+    from .evidence_migration import migrate_project
     from .health_state import (
         finish_health_persistence,
         load_scope_state,
@@ -120,6 +125,11 @@ def _retrieval_options(
 
     `audit` expands version visibility and the default result budget, but never
     widens the selected project or system boundary.
+
+    `adaptive` 是每个任务的开场读取，默认只返回 5 个实体：回放 109 个真实开场查询时
+    99 个触及 10 个上限，而被 Agent 引用的条目约 99% 排在前 5；截断时
+    `omitted_entities` 仍给出其余条目的 ID 与标题，供按标题判断后按 ID 补读。显式
+    `--max-results` 照常覆盖。
     """
     if profile not in RETRIEVAL_PROFILES:
         raise ValueError("INVALID_REQUEST: profile is unsupported")
@@ -127,6 +137,9 @@ def _retrieval_options(
         include_history = True
         max_results = 30 if max_results is None else max_results
         max_chars = 50000 if max_chars is None else max_chars
+    elif profile == "adaptive":
+        max_results = 5 if max_results is None else max_results
+        max_chars = 20000 if max_chars is None else max_chars
     else:
         max_results = 10 if max_results is None else max_results
         max_chars = 20000 if max_chars is None else max_chars
@@ -231,6 +244,12 @@ class InitializeResult:
 
 @dataclass(frozen=True)
 class ResolvedContext:
+    """一次命令解析出的知识根与项目。
+
+    ``repository`` 是 ``--cwd`` 所在的业务仓库根（Git 顶层或本地目录），capture 用它
+    记录证据指纹，``capture --check`` 用它作默认源码根，避免同一次调用再跑一次 git。
+    """
+
     root: Path
     record: ProjectRecord
     knowledge_language: str
@@ -238,6 +257,7 @@ class ResolvedContext:
     remote_warning: str | None = None
     identity_advisory: str | None = None
     refresh_global_health: bool = False
+    repository: Path | None = None
 
 
 def initialize(root: Path, template: Path | None = None) -> InitializeResult:
@@ -255,12 +275,14 @@ def resolve(root: Path, cwd: Path) -> ResolvedContext:
     resolved_root, repository = validate_external_root(root, repository)
     recover_transactions(resolved_root)
     initialized = initialize(resolved_root)
+    # origin 只查一次：同一个值既用于告警，也用于登记，不再各跑一次 git config。
+    remote_warning, origin_url = origin_remote_warning(repository)
     record, _ = ensure_project_registration(
         initialized.root,
         repository,
         resolved_repo=True,
+        origin_url=origin_url or "",
     )
-    remote_warning, _ = origin_remote_warning(repository)
     ensure_health_layout(initialized.root)
     with file_lock(
         initialized.root,
@@ -270,7 +292,7 @@ def resolve(root: Path, cwd: Path) -> ResolvedContext:
         ensure_health_layout(initialized.root, record)
     ensure_project_snapshot(initialized.root, record)
     rebuild_global_health(initialized.root)
-    return _health_context(initialized.root, record, remote_warning)
+    return _health_context(initialized.root, record, remote_warning, repository=repository)
 
 
 def ensure_for_health(root: Path, cwd: Path) -> ResolvedContext:
@@ -295,12 +317,13 @@ def ensure_for_health(root: Path, cwd: Path) -> ResolvedContext:
     resolved_root, repository = validate_external_root(root, repository)
     recover_transactions(resolved_root)
     initialized = initialize(resolved_root)
+    remote_warning, origin_url = origin_remote_warning(repository)
     record, created = ensure_project_registration(
         initialized.root,
         repository,
         resolved_repo=True,
+        origin_url=origin_url or "",
     )
-    remote_warning, _ = origin_remote_warning(repository)
     ensure_health_layout(initialized.root)
     with file_lock(
         initialized.root,
@@ -315,6 +338,7 @@ def ensure_for_health(root: Path, cwd: Path) -> ResolvedContext:
         record,
         remote_warning,
         refresh_global_health=created,
+        repository=repository,
     )
 
 
@@ -324,6 +348,7 @@ def _health_context(
     remote_warning: str | None,
     *,
     refresh_global_health: bool = False,
+    repository: Path | None = None,
 ) -> ResolvedContext:
     project = root / record.relative_path
     return ResolvedContext(
@@ -340,6 +365,7 @@ def _health_context(
         remote_warning=remote_warning,
         identity_advisory=identity_advisory(record),
         refresh_global_health=refresh_global_health,
+        repository=repository,
     )
 
 
@@ -418,10 +444,18 @@ def preflight(root: Path, cwd: Path) -> dict[str, object]:
 
 
 def capture(
-    context: ResolvedContext, request: CaptureRequest, today: date
+    context: ResolvedContext,
+    request: CaptureRequest,
+    today: date,
+    source_root: Path | None = None,
 ) -> CaptureResult:
-    """Persist an explicitly classified durable knowledge entry."""
-    return capture_knowledge(context.root, context.record, request, today)
+    """Persist an explicitly classified durable knowledge entry.
+
+    证据指纹按 ``source_root`` 计算，未给出时用 ``--cwd`` 所在的仓库根。
+    """
+    return capture_knowledge(
+        context.root, context.record, request, today, source_root or context.repository
+    )
 
 
 def retrieve_context(
@@ -681,14 +715,23 @@ def read_context_for_path(
 
 @dataclass(frozen=True)
 class CheckResult:
+    """一次健康检查的结果。
+
+    `changed_paths` 是本次检查写入的健康页；`focus_paths` 是调用方传入的变更页面，
+    以知识根相对路径（POSIX）表示，与 `ReviewCandidate.path` 同一口径，
+    供返回时只保留与本次变更相关的复查候选。为空表示全项目检查。
+    """
+
     report: CheckReport
     changed_paths: tuple[Path, ...]
     new_paths: tuple[Path, ...] = ()
+    focus_paths: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
 class DeepAuditResult:
     report: DeepAuditReport
+    check_report: CheckReport
     changed_paths: tuple[Path, ...]
     new_paths: tuple[Path, ...] = ()
 
@@ -728,13 +771,15 @@ def _run_scoped_check(
     today: date,
     source_root: Path | None,
     review_after_days: int | None = None,
+    trigger: tuple[str, list[str]] | None = None,
 ) -> CheckReport:
     scan_root = _scope_scan_root(context, scope).resolve()
-    trigger = _trigger(
-        _scope_trigger_values(context, scope, today),
-        changed_paths,
-        today,
-    )
+    if trigger is None:
+        trigger = _trigger(
+            _scope_trigger_values(context, scope, today),
+            changed_paths,
+            today,
+        )
     changed = [path.resolve() for path in changed_paths]
     source = source_root.resolve() if source_root is not None else None
     pages = _load_page_contents(scan_root)
@@ -799,9 +844,16 @@ def check(
         committed,
         force_rebuild=context.refresh_global_health,
     )
+    resolved_root = context.root.resolve()
+    focus_paths = frozenset(
+        path.resolve().relative_to(resolved_root).as_posix()
+        for path in changed_paths
+        if path.resolve().is_relative_to(resolved_root)
+    )
     return CheckResult(
         report=report,
         changed_paths=persisted,
+        focus_paths=focus_paths,
     )
 
 
@@ -811,12 +863,24 @@ def audit(
     source_root: Path | None = None,
     scope: str = "project",
 ) -> DeepAuditResult:
-    """Persist an explicit Deep Audit without changing business repositories."""
+    """Persist an explicit Deep Audit without changing business repositories.
+
+    同一把锁内先跑一次完整的 Deep 级别 check（不针对变更页面），再跑 audit：
+    健康页写入两者合集，audit 不再覆盖 check 已发现的问题。
+    """
     with file_lock(
         context.root,
         scope_lock_name(context.record, scope),
         operation="audit",
     ):
+        check_report = _run_scoped_check(
+            context,
+            scope,
+            [],
+            today,
+            source_root,
+            trigger=("Deep", ["Explicit Deep audit"]),
+        )
         report = run_deep_audit(
             context.root,
             _scope_scan_root(context, scope),
@@ -826,6 +890,7 @@ def audit(
             context.root,
             context.record,
             scope,
+            check_report,
             report,
             today,
         )
@@ -834,7 +899,9 @@ def audit(
         committed,
         force_rebuild=context.refresh_global_health,
     )
-    return DeepAuditResult(report=report, changed_paths=persisted)
+    return DeepAuditResult(
+        report=report, check_report=check_report, changed_paths=persisted
+    )
 def _parse_date(value: str | None) -> date:
     return date.fromisoformat(value) if value else date.today()
 
@@ -892,14 +959,16 @@ def _system_payload(record: object) -> dict[str, object]:
 
 
 def _write_payload(payload: dict[str, object]) -> None:
-    """Emit the response as UTF-8 JSON regardless of the console's codepage.
+    """Emit the response as one line of compact UTF-8 JSON, regardless of codepage.
 
     `print` would encode with `sys.stdout.encoding`, which is the locale
     codepage on Windows (e.g. `gbk`); a CJK title would then reach the caller as
     non-UTF-8 bytes. RFC 8259 requires UTF-8 for JSON exchanged between systems,
-    so the bytes are written explicitly with `\n` endings.
+    so the bytes are written explicitly with a `\n` ending. The output is
+    compact because its reader is an Agent whose context pays for every byte;
+    indentation added about a third to each response without adding content.
     """
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     stream = getattr(sys.stdout, "buffer", None)
     if stream is None:  # a text-only stream (e.g. a test's StringIO)
         sys.stdout.write(encoded.decode("utf-8") + "\n")
@@ -907,6 +976,89 @@ def _write_payload(payload: dict[str, object]) -> None:
     sys.stdout.flush()
     stream.write(encoded + b"\n")
     stream.flush()
+
+
+def _check_payload(result: CheckResult) -> dict[str, object]:
+    """The structured response shared by `check` and `capture --check`.
+
+    只返回结构化 `findings`，不再附带同内容的 Markdown `report`：两者逐项相同，
+    重复输出会让模型上下文里的健康结果翻倍。Markdown 视图已持久化在健康页中。
+
+    `review_candidates` 是全项目扫描结果，证据变化类候选会随源码改动持续累积，
+    大项目每次写入都全量返回会达到数万字符。因此带 `--changed` 时只返回本次变更页面
+    自己的候选（evidence 路径错误、跨项目 evidence 等写入校验信号），其余只在
+    `review_candidate_counts` 中按 reason 计数；不带 `--changed` 的全项目检查仍返回全量。
+    健康日志按 report 持久化，与健康页同一口径：强信号逐条，提示类只记计数。
+    """
+    findings = result.report.to_dict()
+    candidates = result.report.review_candidates
+    if result.focus_paths:
+        findings["review_candidates"] = [
+            item.to_dict() for item in candidates if item.path in result.focus_paths
+        ]
+    return {
+        "check_type": result.report.check_type,
+        "changed_paths": [str(path) for path in result.changed_paths],
+        "findings": findings,
+        "review_candidate_counts": _candidate_counts(candidates),
+    }
+
+
+def _candidate_counts(candidates: list[ReviewCandidate]) -> dict[str, int]:
+    return dict(sorted(Counter(item.reason for item in candidates).items()))
+
+
+def _audit_payload(result: DeepAuditResult) -> dict[str, object]:
+    """audit 的响应：audit 自身结果，加上同时跑的完整 check。
+
+    `check.findings.review_candidates` 只列强信号，提示类按 reason 计入
+    `check.review_candidate_counts`，与健康页口径一致；全项目提示类明细仍由
+    不带 `--changed` 的 check 返回（大项目实测 200KB 以上，不随 audit 重复输出）。
+    """
+    check_findings = result.check_report.to_dict()
+    candidates = result.check_report.review_candidates
+    check_findings["review_candidates"] = [
+        item.to_dict() for item in candidates if item.severity == "strong"
+    ]
+    return {
+        "changed_paths": [str(path) for path in result.changed_paths],
+        "report": result.report.to_markdown(),
+        "findings": result.report.to_dict(),
+        "check": {
+            "check_type": result.check_report.check_type,
+            "findings": check_findings,
+            "review_candidate_counts": _candidate_counts(candidates),
+        },
+    }
+
+
+def _capture_check(context: ResolvedContext, result: CaptureResult, args: argparse.Namespace) -> dict[str, object]:
+    """Run the post-write health check for one committed capture, in-process.
+
+    It calls the same `check` with exactly the capture's changed paths, new
+    paths and health scope, so the persisted health state equals a separate
+    `check` invocation. The write is already committed: a check failure is
+    reported in `state`, never as a capture failure, and the caller must not
+    replay capture to repair it. A skipped capture made no write and is not
+    checked, matching the closeout rule that a skip proves no new health run.
+    """
+    if result.skipped or not result.changed_paths:
+        return {"state": "not_run", "reason": "no_new_write"}
+    try:
+        source_root = Path(args.source_root) if args.source_root else context.repository
+        checked = check(
+            context,
+            list(result.changed_paths),
+            _parse_date(args.today),
+            source_root,
+            list(result.new_paths),
+            result.health_scope or "project",
+        )
+    except TracebookError as error:
+        return {"state": "failed", "error": error_payload(error)["error"]}
+    except (ValueError, OSError) as error:
+        return {"state": "failed", "error": str(error)}
+    return {"state": "completed", **_check_payload(checked)}
 
 
 def _write_error(error: Exception) -> int:
@@ -1103,7 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
     context_read_path_parser.add_argument("--max-results", type=int, default=None)
     context_read_path_parser.add_argument("--max-chars", type=int, default=None)
 
-    for name in ("resolve", "capture", "check", "audit", "context"):
+    for name in ("resolve", "capture", "check", "audit", "context", "migrate-evidence-fingerprints"):
         command = commands.add_parser(name)
         command.add_argument("--root")
         command.add_argument("--cwd", required=True)
@@ -1136,6 +1288,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow intentional runs of ASCII question marks or replacement markers.",
     )
+    capture_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="After a committed, non-skipped write, run the health check for its "
+        "changed paths and scope in the same call and include it as `check`.",
+    )
+    capture_parser.add_argument(
+        "--source-root",
+        help="Evidence source root for fingerprints and --check; defaults to the --cwd repository root.",
+    )
 
     context_parser = commands.choices["context"]
     context_parser.add_argument("--query", default="")
@@ -1161,6 +1323,14 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument(
         "--scope", choices=("project", "domain", "pattern"), default="project"
     )
+
+    migrate_parser = commands.choices["migrate-evidence-fingerprints"]
+    migrate_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write the fingerprints and corrected line ranges; without it the command only reports.",
+    )
+    migrate_parser.add_argument("--today")
 
     audit_parser = commands.choices["audit"]
     audit_parser.add_argument("--source-root")
@@ -1370,7 +1540,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         prepare_context = (
-            ensure_for_health if args.command in {"check", "audit"} else resolve
+            ensure_for_health
+            if args.command in {"check", "audit", "migrate-evidence-fingerprints"}
+            else resolve
         )
         context = prepare_context(root, Path(args.cwd))
     except TracebookError as error:
@@ -1407,6 +1579,21 @@ def main(argv: list[str] | None = None) -> int:
         except (TracebookError, ValueError) as error:
             return _write_command_error(error)
 
+    if args.command == "migrate-evidence-fingerprints":
+        try:
+            assert context.repository is not None
+            migration = migrate_project(
+                context.root,
+                context.record,
+                context.repository,
+                _parse_date(args.today),
+                apply=args.apply,
+            )
+        except (TracebookError, ValueError) as error:
+            return _write_error(error)
+        _write_payload(migration.to_dict(applied=args.apply))
+        return 0
+
     if args.command == "audit":
         try:
             result = audit(
@@ -1417,19 +1604,18 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (TracebookError, ValueError) as error:
             return _write_error(error)
-        _write_payload(
-            {
-                "changed_paths": [str(path) for path in result.changed_paths],
-                "report": result.report.to_markdown(),
-                "findings": result.report.to_dict(),
-            }
-        )
+        _write_payload(_audit_payload(result))
         return 0
     if args.command == "capture":
         try:
             assert capture_request is not None and decoded_capture is not None
             request = capture_request
-            result = capture(context, request, _parse_date(args.today))
+            result = capture(
+                context,
+                request,
+                _parse_date(args.today),
+                Path(args.source_root) if args.source_root else None,
+            )
         except (ValueError, TypeError) as error:
             return _write_error(error)
         response = {
@@ -1446,6 +1632,8 @@ def main(argv: list[str] | None = None) -> int:
         user_summary = _user_summary(context, request, result)
         if user_summary is not None:
             response["user_summary"] = user_summary
+        if args.check:
+            response["check"] = _capture_check(context, result, args)
         _write_payload(response)
         return 0
 
@@ -1461,14 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except (TracebookError, ValueError) as error:
         return _write_error(error)
-    _write_payload(
-        {
-            "check_type": result.report.check_type,
-            "changed_paths": [str(path) for path in result.changed_paths],
-            "report": result.report.to_markdown(),
-            "findings": result.report.to_dict(),
-        }
-    )
+    _write_payload(_check_payload(result))
     return 0
 
 

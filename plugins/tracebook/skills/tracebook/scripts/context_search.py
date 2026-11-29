@@ -9,6 +9,7 @@ import json
 import math
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Mapping
 
 from .knowledge_parse import (
@@ -55,17 +56,30 @@ def _recency_key(updated: str) -> tuple[int, ...]:
         return (0,)
 
 
-def _tokens(normalized: str, *, components: bool = False) -> set[str]:
-    """Tokenize normalized text; expand candidate components, not query terms."""
-    words = set(WORD.findall(normalized))
+def _token_counts(normalized: str, *, components: bool = False) -> Counter[str]:
+    """Count tokens in normalized text; expand candidate components, not query terms.
+
+    Words are ASCII/digit runs (hyphenated runs kept whole, plus their parts when
+    `components` is set); CJK runs become character bigrams, or the single
+    character for a one-character run.
+    """
+    counts = Counter(WORD.findall(normalized))
     if components:
-        words.update(part for word in tuple(words) if "-" in word for part in word.split("-"))
+        for word, count in tuple(counts.items()):
+            if "-" in word:
+                for part in word.split("-"):
+                    counts[part] += count
     for run in CJK_RUN.findall(normalized):
         if len(run) == 1:
-            words.add(run)
+            counts[run] += 1
         else:
-            words.update(run[index:index + 2] for index in range(len(run) - 1))
-    return words
+            counts.update(run[index:index + 2] for index in range(len(run) - 1))
+    return counts
+
+
+def _tokens(normalized: str, *, components: bool = False) -> set[str]:
+    """The distinct tokens of `_token_counts`."""
+    return set(_token_counts(normalized, components=components))
 
 
 def _identifiers(normalized: str, *, components: bool = False) -> set[str]:
@@ -242,53 +256,84 @@ def _candidates(root: Path, projects: tuple[ProjectRecord, ...], scope: str, inc
     return current, history, warnings
 
 
-def _candidate_fields(candidate: Candidate) -> tuple[tuple[str, int], ...]:
-    """The scored fields of a candidate and their structural weights."""
-    return (
-        (candidate.fields["knowledge_id"], 0),
-        (candidate.fields["title"], 12),
-        (" ".join(_evidence(candidate.section)), 10),
-        # Preserve the existing section scoring, including its Evidence block.
-        (candidate.section, 4),
-    )
+# BM25F field weights keep the earlier 12:10:4 title/evidence/section ratio. The
+# knowledge ID is admitted and identifier-checked but not scored (weight 0).
+FIELD_WEIGHTS = (("knowledge_id", 0.0), ("title", 3.0), ("evidence", 2.5), ("section", 1.0))
+BM25_K1 = 1.2
+BM25_B = 0.75
+BM25_SCALE = 10.0
 
 
-def _document_frequencies(candidates: list[Candidate]) -> dict[str, int]:
-    """Count, per token, how many candidates contain it in any scored field.
+@dataclass(frozen=True)
+class _Field:
+    normalized: str
+    counts: Counter[str]
+    length: int
 
-    Computed over the request's own candidate set, so no corpus cache or index
-    is retained between requests. A token is counted once per candidate.
+
+def _candidate_fields(candidate: Candidate) -> dict[str, _Field]:
+    """Tokenize each scored field once. Evidence is scored separately and again
+    inside the section, preserving the earlier section scoring."""
+    fields: dict[str, _Field] = {}
+    for name, value in (
+        ("knowledge_id", candidate.fields["knowledge_id"]),
+        ("title", candidate.fields["title"]),
+        ("evidence", " ".join(_evidence(candidate.section))),
+        ("section", candidate.section),
+    ):
+        normalized = _norm(value)
+        counts = _token_counts(normalized, components=True)
+        fields[name] = _Field(normalized, counts, sum(counts.values()))
+    return fields
+
+
+class _RequestStats:
+    """BM25F corpus statistics and field tokens for one request.
+
+    Built from the request's own candidates and discarded with the request, so
+    no index or cross-request cache exists. Each field is tokenized once and
+    reused for admission, document frequency and scoring. A candidate outside
+    the set (for example a History version) is tokenized on demand and not cached.
     """
-    frequencies: dict[str, int] = {}
-    for candidate in candidates:
-        seen: set[str] = set()
-        for value, _ in _candidate_fields(candidate):
-            for token in _tokens(_norm(value), components=True):
-                if token not in seen:
-                    seen.add(token)
-                    frequencies[token] = frequencies.get(token, 0) + 1
-    return frequencies
+
+    def __init__(self, candidates: list[Candidate]) -> None:
+        self._fields: dict[int, dict[str, _Field]] = {}
+        self.total = len(candidates)
+        frequencies: Counter[str] = Counter()
+        lengths: Counter[str] = Counter()
+        for candidate in candidates:
+            fields = self._fields[id(candidate)] = _candidate_fields(candidate)
+            present: set[str] = set()
+            for name, field in fields.items():
+                present.update(field.counts)
+                lengths[name] += field.length
+            frequencies.update(present)
+        self._frequencies = frequencies
+        self._average = {name: (lengths[name] / self.total if self.total else 0.0) or 1.0
+                         for name, _ in FIELD_WEIGHTS}
+
+    def fields(self, candidate: Candidate) -> dict[str, _Field]:
+        return self._fields.get(id(candidate)) or _candidate_fields(candidate)
+
+    def idf(self, token: str) -> float:
+        """BM25 IDF, `log(1 + (N - df + 0.5) / (df + 0.5))`: near zero for a token
+        on almost every page, larger for rare ones, never negative."""
+        frequency = self._frequencies.get(token, 0)
+        return math.log(1 + (self.total - frequency + 0.5) / (frequency + 0.5))
+
+    def length_norm(self, name: str, length: int) -> float:
+        return 1 - BM25_B + BM25_B * length / self._average[name]
 
 
-def _inverse_document_frequency(frequencies: dict[str, int], total: int) -> dict[str, float]:
-    """Smoothed IDF: `log(N / (df + 1)) + 1`. Always positive, so a term that
-    appears everywhere still contributes, only far less than a rare one."""
-    if total <= 0:
-        return {}
-    return {token: math.log(total / (count + 1)) + 1.0 for token, count in frequencies.items()}
+def _evaluate_match(candidate: Candidate, query: _Query, stats: _RequestStats) -> tuple[bool, int, int]:
+    """Admit and score a candidate with BM25F.
 
-
-def _evaluate_match(
-    candidate: Candidate,
-    query: _Query,
-    idf: dict[str, float] | None = None,
-) -> tuple[bool, int, int]:
-    """Reuse each field's tokens for admission and score; retain no corpus cache.
-
-    When `idf` is supplied, each shared token contributes its inverse document
-    frequency instead of a flat count, so rare identifiers outrank tokens that
-    appear across the whole corpus. Without it the previous flat weighting is
-    preserved.
+    Admission is unchanged: an exact knowledge ID, an effective query token in
+    any field, or a complete identifier. Scoring combines each effective
+    token's field frequencies, weighted and length-normalized per field, into
+    one frequency and saturates it once with k1. A token repeated across the
+    title, evidence and section therefore stays bounded, and pages matching
+    more distinct query terms rank higher.
     """
     score = 10 if candidate.fields.get("status") == "current" and not candidate.historical else 0
     if not query.normalized.strip():
@@ -297,20 +342,25 @@ def _evaluate_match(
     eligible, identifier_hit = exact_id, False
     if exact_id:
         score += 100
-    for value, weight in _candidate_fields(candidate):
-        normalized = _norm(value)
-        tokens = _tokens(normalized, components=True)
-        eligible = eligible or bool(query.effective & tokens)
-        shared_tokens = query.tokens & tokens
-        if idf is None:
-            score += weight * len(shared_tokens)
-        else:
-            score += round(weight * sum(idf.get(token, 1.0) for token in shared_tokens))
+    fields = stats.fields(candidate)
+    combined: Counter[str] = Counter()
+    for name, weight in FIELD_WEIGHTS:
+        field = fields[name]
+        matched = query.effective & field.counts.keys()
+        eligible = eligible or bool(matched)
+        if weight and matched:
+            norm = stats.length_norm(name, field.length)
+            for token in matched:
+                combined[token] += weight * field.counts[token] / norm
         # A complete identifier also shares a lexical token. Avoid a second
         # regex scan of unrelated fields, especially for exact-ID text queries.
-        if query.identifiers and shared_tokens and not identifier_hit:
-            identifier_hit = bool(query.identifiers & _identifiers(normalized, components=True))
-    return eligible or identifier_hit, score, 2 if exact_id else int(identifier_hit)
+        if query.identifiers and not identifier_hit and query.tokens & field.counts.keys():
+            identifier_hit = bool(query.identifiers & _identifiers(field.normalized, components=True))
+    lexical = sum(
+        stats.idf(token) * frequency * (BM25_K1 + 1) / (frequency + BM25_K1)
+        for token, frequency in combined.items()
+    )
+    return eligible or identifier_hit, score + round(BM25_SCALE * lexical), 2 if exact_id else int(identifier_hit)
 
 
 def context(
@@ -355,14 +405,13 @@ def context(
         and (allowed_kinds is None or item.fields["type"] in allowed_kinds)
     ]
     scored: list[tuple[Candidate, int, bool, Candidate, int]] = []
-    # IDF is derived from this request's own candidate set, so document
-    # frequencies reflect the pages actually under consideration and nothing
-    # is cached between requests.
-    idf = _inverse_document_frequency(_document_frequencies(selected), len(selected))
+    # Statistics come from this request's selected candidates and are released
+    # with the request; nothing is cached between requests.
+    stats = _RequestStats(selected)
     for item in selected:
         evidence_hit = bool(wanted & _evidence_keys(item.section)) if wanted else False
         exact_id = knowledge_id is not None and item.fields["knowledge_id"] == knowledge_id
-        overlap, score, identifier_rank = _evaluate_match(item, parsed_query, idf)
+        overlap, score, identifier_rank = _evaluate_match(item, parsed_query, stats)
         direct = exact_id or evidence_hit or (has_query and overlap)
         matched = item
         if not direct:
@@ -370,7 +419,7 @@ def context(
             # status/kind/project filters or earns a Current evidence-path match.
             history_hits = []
             for historical in history_by_path.get(item.path, ()) if discover_history and has_query else ():
-                hit, old_score, old_rank = _evaluate_match(historical, parsed_query, idf)
+                hit, old_score, old_rank = _evaluate_match(historical, parsed_query, stats)
                 if hit:
                     history_hits.append((historical, old_score, old_rank))
             if not history_hits:
@@ -408,7 +457,7 @@ def context(
     historical: list[dict[str, object]] = []
     if include_history:
         for item in history_for_returned:
-            _, score, _ = _evaluate_match(item, parsed_query)
+            _, score, _ = _evaluate_match(item, parsed_query, stats)
             value = item.payload(root, score, full_content=full_content)
             if not budget.append(historical, value):
                 char_truncated = True
@@ -426,10 +475,13 @@ def context(
     def omission_sample(items: list[Candidate]) -> tuple[list[dict[str, str]], bool]:
         # A path identifies the collection as well as the ID, including when
         # explicit multi-project or cross-kind reads contain identical IDs.
+        # title 让调用方无需逐条补读就能判断相关性：真实知识的 ID 多为英文短名，
+        # 而表名、口径等判断依据只出现在标题里；每项约多 47 字符，仍计入同一预算。
         unique = {item.path: item for item in items}
         sample: list[dict[str, str]] = []
         for item in list(unique.values())[:10]:
             value = {"knowledge_id": item.fields["knowledge_id"],
+                     "title": item.fields["title"],
                      "path": item.path.relative_to(root).as_posix()}
             if not budget.append(sample, value):
                 break

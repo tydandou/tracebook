@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 import re
 
-from .knowledge_parse import current_evidence_paths, invalid_current_file_evidence
+from .evidence_fingerprint import (
+    file_fingerprint,
+    locate,
+    normalized_lines,
+    parse_file_evidence,
+    parse_fingerprints,
+    relocated_item,
+)
+from .knowledge_parse import (
+    current_evidence_items,
+    invalid_current_file_evidence,
+)
 from .knowledge_schema import LIFECYCLE_STATUSES
 from .request_transport import suspicious_text_findings
 
@@ -56,6 +69,7 @@ class CheckReport:
     entity_issues: list[str]
     content_integrity_issues: list[str] = field(default_factory=list)
     review_candidates: list[ReviewCandidate] = field(default_factory=list)
+    pending_entities: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -72,9 +86,20 @@ class CheckReport:
             "entity_issues": list(self.entity_issues),
             "content_integrity_issues": list(self.content_integrity_issues),
             "review_candidates": [item.to_dict() for item in self.review_candidates],
+            "pending_entities": list(self.pending_entities),
         }
 
     def to_markdown(self) -> str:
+        """持久化到健康日志的 Markdown 视图。
+
+        复查候选与健康页同一口径：强信号逐条列出，提示类只写一行按 reason 的计数。
+        提示类逐条明细每次检查都大致相同，逐条追加会让日志每条约 40 KB、按检查次数
+        线性增长；完整列表由带 ``--source-root``、不带 ``--changed`` 的 check 返回。
+        """
+        review_lines = [
+            *(candidate.render() for candidate in self.review_candidates if candidate.severity == "strong"),
+            *advisory_summary(self.review_candidates),
+        ]
         sections = [
             ("Check Type", [self.check_type]),
             ("Trigger Reason", self.trigger_reasons),
@@ -88,7 +113,8 @@ class CheckReport:
             ("Log Growth", self.log_growth),
             ("Schema-v2 Entity Integrity", self.entity_issues),
             ("Text Encoding Integrity", self.content_integrity_issues),
-            ("Review Candidates", [candidate.render() for candidate in self.review_candidates]),
+            ("Review Candidates", review_lines),
+            ("Pending Entities", list(pending_entities_summary(self.pending_entities))),
         ]
         lines = ["## Knowledge Health Check", ""]
         for heading, values in sections:
@@ -127,6 +153,42 @@ class DeepAuditReport:
             lines.append("")
         lines.extend(["### Need Human Review", "", "- Review every candidate against its evidence; this report does not assert business truth.", ""])
         return "\n".join(lines)
+
+
+def advisory_summary(candidates: Sequence[ReviewCandidate]) -> tuple[str, ...]:
+    """把提示类复查候选汇总成一行计数，供健康页与健康日志共用。
+
+    提示类候选（如 evidence_line_shifted、system_relation_candidate）只能提示复查，
+    逐条写入会让健康页和日志被长期累积的条目占满。这里只保留按 reason 的计数。
+    提示文字优先引导按页查看（`check --changed <知识页>` 只返回该页的候选）；全项目
+    逐条明细由带 `--source-root`、不带 `--changed` 的 check 返回，大项目可达数百 KB，
+    因此注明其规模。健康页把这一行记为 Advisory，不参与风险等级判定。
+    """
+    counts = Counter(candidate.reason for candidate in candidates if candidate.severity != "strong")
+    if not counts:
+        return ()
+    summary = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
+    return (
+        f"advisory review candidates: {summary}; "
+        "run check --source-root with --changed <knowledge page> for one page's list; "
+        "without --changed it lists every candidate and can be large",
+    )
+
+
+def pending_entities_summary(entities: Sequence[str]) -> tuple[str, ...]:
+    """把 ``status: pending`` 实体汇总成一行计数，供健康页与健康日志共用。
+
+    pending 是生命周期规则要求的正式状态（未获批的方案、已确认存在但未解决的风险），
+    不是知识缺陷：健康页记为 Advisory，不参与风险等级，也不计入 Pending Confirmations。
+    """
+    if not entities:
+        return ()
+    return (
+        f"pending entities: {len(entities)}; "
+        "list them with context-read-path --status pending",
+    )
+
+
 def _relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
@@ -188,6 +250,10 @@ def _trigger(
     return "Local", ["No Light, Regular, or Deep trigger"]
 
 
+# 跑完 Regular 全部检查的级别：Deep 只是额外要求一次 audit，检查项本身不少于 Regular。
+REGULAR_COVERAGE = frozenset({"Regular", "Deep"})
+
+
 def _markdown_files(project_dir: Path) -> list[Path]:
     return sorted(project_dir.rglob("*.md"))
 
@@ -195,10 +261,17 @@ def _markdown_files(project_dir: Path) -> list[Path]:
 PageContents = dict[Path, str]
 
 
+# check 自己写的健康日志目录。日志逐次追加检查报告，不是知识页；扫描它只会重复检查
+# 已报告过的内容，且成本随检查次数线性增长（实测一个项目 54 MB，占页面字节 92%）。
+HEALTH_LOG_DIRECTORY = "health-logs"
+
+
 def _load_page_contents(project_dir: Path) -> PageContents:
+    """读取待检查的页面，跳过 ``health-logs/``；Deep Audit 的 _deep_pages 同样排除它。"""
     return {
         page: page.read_text(encoding="utf-8")
         for page in _markdown_files(project_dir)
+        if HEALTH_LOG_DIRECTORY not in page.relative_to(project_dir).parts
     }
 
 
@@ -261,13 +334,41 @@ def _wikilink_matches(
     return sorted(matches)
 
 
+FENCED_CODE = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)")
+INLINE_CODE = re.compile(r"(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
+
+
+def _without_code(content: str) -> str:
+    """去掉围栏代码块与行内代码：其中的 `[[...]]` 是字面文本（如接口返回的 `[[order_id]]`），
+    Markdown 与 Obsidian 都不把它渲染成链接。行内代码只在单行内配对，未闭合的反引号
+    不会吞掉其后真实的链接。"""
+    return INLINE_CODE.sub("", FENCED_CODE.sub("", content))
+
+
+def _without_entity_history(content: str) -> str:
+    """schema-v2 实体去掉 ``## History`` 及其后内容：History 不可修订，其中的断链
+    无法清除；证据复查同样只看 Current。非实体页面原样返回。"""
+    if _entity_fields(content) is None:
+        return content
+    return content.split("\n## History\n", 1)[0]
+
+
+def _is_generated_health_page(page: Path) -> bool:
+    """健康页由 check 生成，会原样抄录问题清单；扫描它会把抄录的 `-> [[x]]` 再报成
+    新的断链，问题因此永远无法清除。健康日志在读取页面时已整体跳过。"""
+    return page.name == "health-status.md"
+
+
 def _broken_wikilinks(
     root: Path, project_dir: Path, pages: PageContents
 ) -> tuple[list[str], list[str]]:
     broken: list[str] = []
     ambiguous: list[str] = []
     for page, content in pages.items():
-        for embedded, raw_target in WIKILINK.findall(content):
+        if _is_generated_health_page(page):
+            continue
+        scanned = _without_code(_without_entity_history(content))
+        for embedded, raw_target in WIKILINK.findall(scanned):
             target = _wikilink_target(raw_target)
             if not target:
                 continue
@@ -341,12 +442,27 @@ def _outdated_paths(
     return sorted(set(outdated))
 
 def _pending_confirmations(root: Path, pages: PageContents) -> list[str]:
+    """非实体页面中单独成行的 Pending 标记：正文里尚未确认的事实。
+
+    schema-v2 实体的生命周期由 frontmatter ``status`` 表达，由 ``_pending_entities`` 统计。
+    """
     pending: list[str] = []
     for page, content in pages.items():
+        if _entity_fields(content) is not None:
+            continue
         for number, line in enumerate(content.splitlines(), 1):
             if PENDING_STATUS.fullmatch(line):
                 pending.append(f"{_relative(root, page)}:L{number}")
     return pending
+
+def _pending_entities(root: Path, pages: PageContents) -> list[str]:
+    """``status: pending`` 的 schema-v2 实体页面。"""
+    return sorted(
+        _relative(root, page)
+        for page, content in pages.items()
+        if (_entity_fields(content) or {}).get("status") == "pending"
+    )
+
 
 def _duplicate_pages(root: Path, pages: PageContents) -> list[str]:
     fingerprints: dict[str, Path] = {}
@@ -521,9 +637,23 @@ def _review_candidates(
     source_root: Path | None,
     review_after_days: int | None,
 ) -> list[ReviewCandidate]:
+    """按证据现状列出需要复查的 Current 知识。
+
+    证据是否过期按内容指纹判断（见 ``evidence_fingerprint``），不看文件修改时间：
+
+    - 强信号：证据文件缺失（source_missing）、路径越出源码根（source_outside_root）、
+      行号超出文件末尾且内容找不到（evidence_line_out_of_range）、
+      引用行的内容已经变化（evidence_content_changed）。
+    - 提示类：引用内容还在但换了位置（evidence_line_shifted，附新行号）、
+      不带行号的证据文件内容变化（source_content_changed）、
+      证据没有写入时的指纹而无法判断（evidence_baseline_missing）。
+    """
     if review_after_days is not None and review_after_days <= 0:
         raise ValueError("INVALID_REQUEST: review_after_days must be positive")
     candidates: list[ReviewCandidate] = []
+    resolved_source_root = source_root.resolve() if source_root is not None else None
+    # 同一源文件常被多条知识引用（实测最多 52 条），一次检查内每个文件只读一次。
+    file_lines: dict[Path, list[bytes]] = {}
     for page, content in pages.items():
         fields = _entity_fields(content)
         if fields is None or fields.get("status") != "current":
@@ -532,38 +662,19 @@ def _review_candidates(
         knowledge_id = fields.get("knowledge_id", "")
         title = fields.get("title", knowledge_id)
         updated = _last_date(fields, "updated")
-        if source_root is not None:
-            resolved_source_root = source_root.resolve()
-            missing: list[str] = []
-            newer: list[str] = []
-            outside: list[str] = []
-            for source_path in current_evidence_paths(content):
-                target = (resolved_source_root / source_path).resolve()
-                try:
-                    target.relative_to(resolved_source_root)
-                except ValueError:
-                    outside.append(source_path)
-                    continue
-                if not target.is_file():
-                    missing.append(source_path)
-                    continue
-                if updated is not None and date.fromtimestamp(target.stat().st_mtime) > updated:
-                    newer.append(source_path)
-            if missing:
-                candidates.append(ReviewCandidate(
-                    relative, knowledge_id, title, "source_missing", "strong",
-                    "evidence file(s) not found: " + ", ".join(sorted(missing)),
-                ))
-            if newer:
-                candidates.append(ReviewCandidate(
-                    relative, knowledge_id, title, "source_mtime_newer", "advisory",
-                    "evidence file mtime later than knowledge updated: " + ", ".join(sorted(newer)),
-                ))
-            if outside:
-                candidates.append(ReviewCandidate(
-                    relative, knowledge_id, title, "source_outside_root", "strong",
-                    "evidence path resolves outside source root: " + ", ".join(sorted(outside)),
-                ))
+        if resolved_source_root is not None:
+            findings = _evidence_findings(
+                current_evidence_items(content),
+                parse_fingerprints(fields),
+                resolved_source_root,
+                file_lines,
+            )
+            for reason, severity, prefix in _EVIDENCE_REASONS:
+                if findings.get(reason):
+                    candidates.append(ReviewCandidate(
+                        relative, knowledge_id, title, reason, severity,
+                        prefix + ", ".join(sorted(findings[reason])),
+                    ))
         if review_after_days is not None and updated is not None:
             age = (now - updated).days
             if age > review_after_days:
@@ -572,6 +683,72 @@ def _review_candidates(
                     f"{age} days since last update (threshold {review_after_days})",
                 ))
     return sorted(candidates, key=lambda item: (item.path, item.reason))
+
+
+_EVIDENCE_REASONS = (
+    ("evidence_line_out_of_range", "strong", "cited line beyond end of file: "),
+    ("evidence_content_changed", "strong", "cited lines changed since capture: "),
+    ("source_missing", "strong", "evidence file(s) not found: "),
+    ("source_outside_root", "strong", "evidence path resolves outside source root: "),
+    ("evidence_line_shifted", "advisory", "cited lines unchanged but moved: "),
+    ("source_content_changed", "advisory", "evidence file changed since capture: "),
+    ("evidence_baseline_missing", "advisory", "no capture-time fingerprint to compare: "),
+)
+
+
+def _evidence_findings(
+    items: Sequence[str],
+    fingerprints: dict[str, str],
+    source_root: Path,
+    file_lines: dict[Path, list[bytes]],
+) -> dict[str, list[str]]:
+    """逐条比对一个实体的 Current 文件证据，按 reason 归类。
+
+    同一路径的多条证据各自判断；路径缺失或越界按文件只报一次。
+    """
+    findings: dict[str, list[str]] = {}
+    reported_paths: set[tuple[str, str]] = set()
+
+    def add(reason: str, value: str) -> None:
+        if (reason, value) not in reported_paths:
+            reported_paths.add((reason, value))
+            findings.setdefault(reason, []).append(value)
+
+    for item in items:
+        parsed = parse_file_evidence(item)
+        if parsed is None:
+            continue
+        source_path, line_range = parsed
+        target = (source_root / source_path).resolve()
+        if not target.is_relative_to(source_root):
+            add("source_outside_root", source_path)
+            continue
+        if not target.is_file():
+            add("source_missing", source_path)
+            continue
+        if target not in file_lines:
+            file_lines[target] = normalized_lines(target.read_bytes())
+        lines = file_lines[target]
+        expected = fingerprints.get(item)
+        if line_range is None:
+            if expected is None:
+                add("evidence_baseline_missing", item)
+            elif file_fingerprint(lines) != expected:
+                add("source_content_changed", item)
+            continue
+        start, end = line_range
+        found = locate(lines, start, end, expected) if expected is not None else None
+        if found == (start, end):
+            continue
+        if found is not None:
+            add("evidence_line_shifted", f"{item} -> {relocated_item(item, source_path, found)}")
+        elif end > len(lines):
+            add("evidence_line_out_of_range", f"{source_path}:L{end} (file has {len(lines)} lines)")
+        elif expected is None:
+            add("evidence_baseline_missing", item)
+        else:
+            add("evidence_content_changed", item)
+    return findings
 
 
 def _log_growth(root: Path, pages: PageContents) -> list[str]:
@@ -613,7 +790,7 @@ def _has_evidence(content: str) -> bool:
     return False
 
 DEEP_EXCLUDED_PAGES = {"index.md", "project-status.md", "health-status.md"}
-DEEP_EXCLUDED_DIRECTORIES = {"archive", "health-logs", "logs"}
+DEEP_EXCLUDED_DIRECTORIES = {"archive", HEALTH_LOG_DIRECTORY, "logs"}
 
 
 def _deep_pages(scope_dir: Path) -> list[Path]:
@@ -646,39 +823,58 @@ def _entry_sections(content: str) -> list[list[tuple[int, str]]]:
     return sections
 
 
-def _fact_candidates(root: Path, pages: PageContents) -> list[str]:
+def _audit_sections(content: str, fields: dict[str, str] | None) -> list[list[tuple[int, str]]]:
+    """Deep Audit 的复查范围：每段是一个条目的 (原页行号, 行文本)。
+
+    schema-v2 实体只审 status 为 current 的 ``## Current`` 段，并把整段当作一个条目。
+    History 是已被替换的旧结论，deprecated / superseded / pending 实体也不是现行知识，
+    复查它们只会产生无法处理的候选（实测占事实与根因候选的 75%）；Current 里用户自写的
+    ``##`` 小标题也不应把结论与段尾的 Evidence 切成互不相干的条目。其他页面仍按 ``##`` 分条目。
+    """
+    if fields is None:
+        return _entry_sections(content)
+    if fields.get("status") != "current":
+        return []
+    lines = content.splitlines()
+    if "## Current" not in lines:
+        return []
+    start = lines.index("## Current")
+    end = next(
+        (index for index in range(start + 1, len(lines)) if lines[index] == "## History"),
+        len(lines),
+    )
+    return [[(index + 1, lines[index]) for index in range(start, end)]]
+
+
+def _fact_candidates(relative: str, sections: list[list[tuple[int, str]]]) -> list[str]:
     candidates: list[str] = []
-    for page, content in pages.items():
-        for section in _entry_sections(content):
-            section_content = "\n".join(line for _, line in section)
-            if _has_evidence(section_content) or PENDING_STATUS.search(section_content):
+    for section in sections:
+        section_content = "\n".join(line for _, line in section)
+        if _has_evidence(section_content) or PENDING_STATUS.search(section_content):
+            continue
+        for number, line in section:
+            if ATX_HEADING.match(line) or not line.strip() or line.lower().startswith(("status:", "source:", "evidence:")):
                 continue
-            for number, line in section:
-                if ATX_HEADING.match(line) or not line.strip() or line.lower().startswith(("status:", "source:", "evidence:")):
-                    continue
-                if FACT_MARKER.search(line):
-                    candidates.append(f"{_relative(root, page)}:L{number}: factual claim requires evidence review")
+            if FACT_MARKER.search(line):
+                candidates.append(f"{relative}:L{number}: factual claim requires evidence review")
     return candidates
 
 
-def _missing_audit_sources(root: Path, pages: PageContents, source_root: Path | None) -> list[str]:
-    if source_root is None:
-        return ["Source root was not provided for Deep Audit"]
+def _missing_audit_sources(relative: str, content: str, source_root: Path) -> list[str]:
     missing: list[str] = []
-    for page, content in pages.items():
-        for source_path in SOURCE_PATH.findall(content):
-            if not (source_root / source_path).is_file():
-                missing.append(f"{_relative(root, page)} -> {source_path}")
-    return sorted(set(missing))
+    for source_path in SOURCE_PATH.findall(content):
+        if not (source_root / source_path).is_file():
+            missing.append(f"{relative} -> {source_path}")
+    return missing
 
 
-def _root_cause_candidates(root: Path, pages: PageContents) -> list[str]:
-    candidates: list[str] = []
-    for page, content in pages.items():
-        for number, line in enumerate(content.splitlines(), 1):
-            if "root cause" in line.lower() or "根因" in line:
-                candidates.append(f"{_relative(root, page)}:L{number}: root-cause claim requires human review")
-    return candidates
+def _root_cause_candidates(relative: str, sections: list[list[tuple[int, str]]]) -> list[str]:
+    return [
+        f"{relative}:L{number}: root-cause claim requires human review"
+        for section in sections
+        for number, line in section
+        if "root cause" in line.lower() or "根因" in line
+    ]
 
 
 def _status_log_drift(root: Path, project_dir: Path) -> list[str]:
@@ -694,7 +890,12 @@ def _status_log_drift(root: Path, project_dir: Path) -> list[str]:
 
 
 def run_deep_audit(root: Path, project_dir: Path, source_root: Path | None = None) -> DeepAuditReport:
-    """Generate evidence-review candidates without asserting business truth."""
+    """Generate evidence-review candidates without asserting business truth.
+
+    schema-v2 实体的缺失证据不在这里报：audit 会同时跑一次完整 check，其 ``source_missing``
+    只看 current 实体的 Current 证据，与这里重复报会让同一问题在健康页出现两次。
+    这里的 ``missing_source_paths`` 只覆盖没有 schema-v2 frontmatter 的页面。
+    """
     root = root.resolve()
     project_dir = project_dir.resolve()
     source = source_root.resolve() if source_root is not None else None
@@ -703,11 +904,14 @@ def run_deep_audit(root: Path, project_dir: Path, source_root: Path | None = Non
     causes: list[str] = []
     for page in _deep_pages(project_dir):
         # Reuse this page across the analyses without retaining the whole tree.
-        contents = {page: page.read_text(encoding="utf-8")}
-        facts.extend(_fact_candidates(root, contents))
-        if source is not None:
-            missing.extend(_missing_audit_sources(root, contents, source))
-        causes.extend(_root_cause_candidates(root, contents))
+        content = page.read_text(encoding="utf-8")
+        relative = _relative(root, page)
+        fields = _entity_fields(content)
+        sections = _audit_sections(content, fields)
+        facts.extend(_fact_candidates(relative, sections))
+        if source is not None and fields is None:
+            missing.extend(_missing_audit_sources(relative, content, source))
+        causes.extend(_root_cause_candidates(relative, sections))
     return DeepAuditReport(
         fact_candidates=facts,
         missing_source_paths=(
@@ -769,11 +973,12 @@ def _check_pages(
         missing_sources=_missing_sources(root, project_dir, changed, pages),
         outdated_paths=_outdated_paths(root, pages, source),
         pending_confirmations=_pending_confirmations(root, pages),
-        duplicate_pages=_duplicate_pages(root, pages) if check_type == "Regular" else [],
-        log_growth=_log_growth(root, pages) if check_type == "Regular" else [],
+        duplicate_pages=_duplicate_pages(root, pages) if check_type in REGULAR_COVERAGE else [],
+        log_growth=_log_growth(root, pages) if check_type in REGULAR_COVERAGE else [],
         entity_issues=sorted(
             _schema_v2_entity_issues(root, pages) + _index_entry_issues(root, pages)
         ),
         content_integrity_issues=_content_integrity_issues(root, pages),
         review_candidates=_review_candidates(root, pages, now, source, review_after_days),
+        pending_entities=_pending_entities(root, pages),
     )

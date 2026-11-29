@@ -16,8 +16,9 @@ capture side must keep strict:
 files back this knowledge" through one implementation rather than two copies of
 the same regexes and prefix list.
 
-The capture gate in ``capture.py`` deliberately does NOT share this module: it
-must reject every absolute path, and reusing the lenient normalization here
+The capture gate in ``capture.py`` uses the strict ``stored_evidence_path``, so
+what may be written and what health checks can read are one rule. It must never
+use ``parse_query_evidence``: that lenient entry relativizes absolute paths and
 would widen what may be written.
 """
 
@@ -30,8 +31,8 @@ import unicodedata
 
 
 LINE_SUFFIX = re.compile(r":L\d+(?:-L\d+)?$")
+LINE_RANGE = re.compile(r":L(\d+)(?:-L(\d+))?$")
 DRIVE_PREFIX = re.compile(r"^[a-zA-Z]:")
-SCHEME_OR_DRIVE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 NON_FILE_PREFIXES = ("http://", "https://", "test:", "command:", "human:")
 CURRENT_SECTION = re.compile(r"(?ms)^## Current\n\n(.*?)(?=\n## History\n|\Z)")
 EVIDENCE_BLOCK = re.compile(r"(?ms)^Evidence:\n((?:- `[^`]+`\n?)+)")
@@ -75,6 +76,12 @@ def stored_evidence_path(value: str) -> str | None:
     because the capture API normally validates them. Query parsing has a separate
     lenient entry point for project-internal absolute paths; persisted evidence
     must remain relative and confined.
+
+    去掉 ``:Lx[-Ly]`` 后仍含冒号的条目一律无效：盘符、URL 式 scheme，以及
+    ``path:247-255``、``path:17``、``file.xlsx:T1 第3行`` 这类健康检查读不出行号的后缀。
+    若把它们当作路径拼到源码根上，Windows 会按 NTFS 备用数据流解析 ``file:xxx``，
+    文件明明存在也会被报成 source_missing；统一判无效后，检查报的是
+    ``invalid Current file evidence``，指向真正要改的那条证据。
     """
     if not is_file_evidence(value):
         return None
@@ -84,7 +91,7 @@ def stored_evidence_path(value: str) -> str | None:
     if (
         not normalized
         or path.is_absolute()
-        or SCHEME_OR_DRIVE.match(normalized)
+        or ":" in normalized
         or any(part in {".", ".."} for part in path.parts)
     ):
         return None
@@ -118,6 +125,18 @@ def current_evidence_paths(content: str) -> list[str]:
         for item in evidence_items(section.group(1))
         if (parsed := stored_evidence_path(item)) is not None
     ]
+
+
+def current_evidence_items(content: str) -> list[str]:
+    """``## Current`` 证据块中的原始条目（去掉首尾空白），按页面顺序。
+
+    健康检查按条目原文查找写入时记录的证据指纹，因此这里不做路径规范化；
+    路径解析由调用方用 ``stored_evidence_path`` 完成。
+    """
+    section = CURRENT_SECTION.search(content)
+    if section is None:
+        return []
+    return [item.strip() for item in evidence_items(section.group(1))]
 
 
 def parse_query_evidence(

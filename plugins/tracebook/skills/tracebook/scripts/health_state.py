@@ -10,11 +10,14 @@ import stat
 
 from .errors import TracebookError
 from .check_knowledge import (
+    REGULAR_COVERAGE,
     CheckReport,
     DeepAuditReport,
     ReviewCandidate,
     _entity_fields,
     _relative,
+    advisory_summary,
+    pending_entities_summary,
 )
 from .knowledge_parse import current_evidence_paths
 from .locking import file_lock
@@ -355,6 +358,12 @@ def system_relation_candidates(
                 continue
     if not owners:
         return []
+    # 按登记位置建索引，归属查找沿证据文件的祖先目录由深到浅进行，首个命中即最深
+    # 归属。逐个位置比较 is_relative_to 是 O(证据数 × 位置数)，实测 779 个证据、
+    # 41 个位置需 1.1 秒。同一位置登记多次时与原先一样保留排序在前的项目。
+    by_location: dict[Path, ProjectRecord] = {}
+    for other, location in owners:
+        by_location.setdefault(location, other)
     mine: list[Path] = []
     for location in record.locations:
         try:
@@ -376,17 +385,16 @@ def system_relation_candidates(
                     continue
                 if not target.is_file():
                     continue
-                owner = max(
+                other = next(
                     (
-                        pair for pair in owners
-                        if target.is_relative_to(pair[1])
+                        by_location[ancestor]
+                        for ancestor in (target, *target.parents)
+                        if ancestor in by_location
                     ),
-                    key=lambda pair: len(pair[1].parts),
-                    default=None,
+                    None,
                 )
-                if owner is None:
+                if other is None:
                     continue
-                other, _ = owner
                 if other.project_id == record.project_id or other.project_id in related:
                     continue
                 hits.setdefault(other.name, set()).add(source_path)
@@ -702,12 +710,14 @@ def _scope_paths(
 def _stable_issues(
     high_findings: Sequence[str],
     medium_findings: Sequence[str],
+    advisory_findings: Sequence[str] = (),
 ) -> tuple[str, ...]:
     issues: list[str] = []
     seen: set[str] = set()
     for severity, findings in (
         ("High", high_findings),
         ("Medium", medium_findings),
+        ("Advisory", advisory_findings),
     ):
         for finding in sorted(set(findings)):
             if finding in seen:
@@ -717,34 +727,13 @@ def _stable_issues(
     return tuple(issues)
 
 
-def _check_state(
-    state: HealthState,
-    report: CheckReport,
-    changed_paths: Sequence[Path],
-    new_paths: Sequence[Path],
-    today: date,
-) -> HealthState:
-    if report.check_type == "Light":
-        state = replace(
-            state,
-            last_light=today,
-            changes_since_regular=(
-                state.changes_since_regular + len(set(changed_paths))
-            ),
-            new_pages_since_regular=(
-                state.new_pages_since_regular + len(set(new_paths))
-            ),
-        )
-    elif report.check_type == "Regular":
-        state = replace(
-            state,
-            last_regular=today,
-            changes_since_regular=0,
-            new_pages_since_regular=0,
-        )
-    else:
-        return state
+def _check_findings(report: CheckReport) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """check 结果按健康页口径分为 (High, Medium, Advisory) 三组。
 
+    提示类复查候选的定义就是“不必处理”，只作为 Advisory 计数行显示，不参与风险
+    等级判定；否则只要存在提示，项目就会长期停在 Medium。``status: pending`` 实体是
+    生命周期规则要求的正式记录而不是知识缺陷，同样只作为 Advisory 计数行显示。
+    """
     high_findings = (
         *report.broken_links,
         *report.missing_sources,
@@ -758,38 +747,111 @@ def _check_state(
         *report.duplicate_pages,
         *report.log_growth,
         *report.ambiguous_wikilinks,
-        *(c.render() for c in report.review_candidates if c.severity != "strong"),
     )
+    advisory_findings = (
+        *advisory_summary(report.review_candidates),
+        *pending_entities_summary(report.pending_entities),
+    )
+    return high_findings, medium_findings, advisory_findings
+
+
+def _with_findings(
+    state: HealthState,
+    report: CheckReport,
+    high_findings: Sequence[str],
+    medium_findings: Sequence[str],
+    advisory_findings: Sequence[str],
+    missing_sources: int,
+) -> HealthState:
     risk_level = "High" if high_findings else "Medium" if medium_findings else "Low"
     return replace(
         state,
         pending_confirmations=len(report.pending_confirmations),
-        missing_sources=len(report.missing_sources),
+        missing_sources=missing_sources,
         broken_links=len(report.broken_links),
         orphan_pages=len(report.orphan_pages),
         risk_level=risk_level,
-        issues=_stable_issues(high_findings, medium_findings),
+        issues=_stable_issues(high_findings, medium_findings, advisory_findings),
+    )
+
+
+def _check_state(
+    state: HealthState,
+    report: CheckReport,
+    changed_paths: Sequence[Path],
+    new_paths: Sequence[Path],
+    today: date,
+) -> HealthState:
+    """把一次 check 写入健康状态。
+
+    Deep 级别的 check 已跑完 Regular 的全部检查，按 Regular 记账（更新
+    ``Last Regular Check`` 并清零计数），但不更新 ``Last Deep Check``：Deep 要求的
+    audit 还没跑，之后的 check 仍会返回 Deep，直到 audit 完成。
+    """
+    if report.check_type == "Light":
+        state = replace(
+            state,
+            last_light=today,
+            changes_since_regular=(
+                state.changes_since_regular + len(set(changed_paths))
+            ),
+            new_pages_since_regular=(
+                state.new_pages_since_regular + len(set(new_paths))
+            ),
+        )
+    elif report.check_type in REGULAR_COVERAGE:
+        state = replace(
+            state,
+            last_regular=today,
+            changes_since_regular=0,
+            new_pages_since_regular=0,
+        )
+    else:
+        return state
+    high_findings, medium_findings, advisory_findings = _check_findings(report)
+    return _with_findings(
+        state,
+        report,
+        high_findings,
+        medium_findings,
+        advisory_findings,
+        len(report.missing_sources),
     )
 
 
 def _audit_state(
     state: HealthState,
+    check_report: CheckReport,
     report: DeepAuditReport,
     today: date,
 ) -> HealthState:
-    high_findings = tuple(report.missing_source_paths)
+    """把 audit 与它同时跑的完整 check 合并写入健康状态。
+
+    健康页的问题列表取两者合集，风险等级按合集判定，避免 audit 覆盖掉 check
+    已发现的问题。完整 check 涵盖 Regular，因此同时更新 Last Regular / Deep。
+    """
+    check_high, check_medium, check_advisory = _check_findings(check_report)
+    high_findings = (*check_high, *report.missing_source_paths)
     medium_findings = (
+        *check_medium,
         *report.fact_candidates,
         *report.root_cause_candidates,
         *report.status_log_drift,
     )
-    risk_level = "High" if high_findings else "Medium" if medium_findings else "Low"
-    return replace(
+    state = replace(
         state,
+        last_regular=today,
         last_deep=today,
-        missing_sources=len(report.missing_source_paths),
-        risk_level=risk_level,
-        issues=_stable_issues(high_findings, medium_findings),
+        changes_since_regular=0,
+        new_pages_since_regular=0,
+    )
+    return _with_findings(
+        state,
+        check_report,
+        high_findings,
+        medium_findings,
+        check_advisory,
+        len(check_report.missing_sources) + len(report.missing_source_paths),
     )
 
 
@@ -881,7 +943,7 @@ def persist_check_under_lock(
     new_paths: Sequence[Path],
     today: date,
 ) -> tuple[Path, ...] | None:
-    if report.check_type in {"Local", "Deep"}:
+    if report.check_type == "Local":
         return None
     state = _check_state(
         load_scope_state(root, record, scope, today),
@@ -890,13 +952,16 @@ def persist_check_under_lock(
         new_paths,
         today,
     )
+    # 日志只记实际完成的检查：Deep 级别的 check 完成的是 Regular，Deep 仍待 audit；
+    # 报告正文里的 Check Type 与 Trigger Reason 保留了 Deep 要求。
+    kind = "Regular" if report.check_type == "Deep" else report.check_type
     return _commit_scope_health(
         root,
         record,
         scope,
         today,
         state,
-        f"{report.check_type} Check",
+        f"{kind} Check",
         report.to_markdown(),
     )
 
@@ -905,11 +970,14 @@ def persist_audit_under_lock(
     root: Path,
     record: ProjectRecord,
     scope: str,
+    check_report: CheckReport,
     report: DeepAuditReport,
     today: date,
 ) -> tuple[Path, ...]:
+    """持久化一次 audit 及其同时跑的完整 check：健康页取合集，日志同时保留两份报告。"""
     state = _audit_state(
         load_scope_state(root, record, scope, today),
+        check_report,
         report,
         today,
     )
@@ -920,7 +988,7 @@ def persist_audit_under_lock(
         today,
         state,
         "Deep Audit",
-        report.to_markdown(),
+        check_report.to_markdown().rstrip("\n") + "\n\n" + report.to_markdown(),
     )
 
 
@@ -978,6 +1046,7 @@ def persist_audit(
     root: Path,
     record: ProjectRecord,
     scope: str,
+    check_report: CheckReport,
     report: DeepAuditReport,
     today: date,
 ) -> tuple[Path, ...]:
@@ -992,6 +1061,7 @@ def persist_audit(
             resolved_root,
             record,
             scope,
+            check_report,
             report,
             today,
         )

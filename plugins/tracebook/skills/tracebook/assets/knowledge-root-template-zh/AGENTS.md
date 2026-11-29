@@ -9,20 +9,19 @@
 
 ## 必读顺序
 
-处理业务项目任务时，按以下顺序读取：
+处理业务项目任务时：
 
 1. 当前业务仓库的 `AGENTS.md`（如存在）。
-2. 本文件。
-3. 本根目录的 `index.md`——六个分区的导航入口。
-4. `00-global/health/health-status.md`（各范围健康概览）。
-5. 解析器返回的当前项目路径，再读其 `index.md`。
-6. 当前项目的 `project-status.md`，再读完整 `health-status.md`，包括人工备注。
-   仅在任务明确涉及其他范围或要求全局健康审查时跟进其他范围的 `Details` 链接；
-   概览是持久状态，不代表本次已执行检查。
-7. 用任务原文执行 runner 的 `context-read-path --profile adaptive`（即 Skill 的 Quick Start
-   步骤 2）。若 `preflight` 返回 `blocked: true`，先执行其
-   `required_action.argv`，再回到这一步。
-8. 只读该命令返回的、与任务相关的权威页。
+2. 执行 runner 的 `preflight`，再用任务原文执行 `context-read-path --profile adaptive`
+   （即 Skill 的 Quick Start 步骤 1、2）。若 `preflight` 返回 `blocked: true`，先执行其
+   `required_action.argv`。
+3. 只读该命令返回的、与任务相关的权威页。
+
+其余内容按需读取：首次写入前或对规则有疑问时读本文件；没有具体检索词时读本根目录的
+`index.md` 或项目 `index.md`；涉及近期变更时读项目 `project-status.md`；任务涉及知识健康时
+读完整 `health-status.md`（包括人工备注）和 `00-global/health/health-status.md`。
+仅在任务明确涉及其他范围或要求全局健康审查时跟进其他范围的 `Details` 链接；
+概览是持久状态，不代表本次已执行检查。
 
 开场读取不是唯一一次检索。任务中途拿到新的文件路径、标识符或 `knowledge_id` 时，
 可以再次检索；判断有用即可执行，无需额外许可。

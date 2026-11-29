@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
-import re
 
+from .knowledge_parse import stored_evidence_path
 from .project_registry import ProjectRecord
 
 
@@ -37,23 +37,8 @@ class CaptureResult:
     warnings: tuple[str, ...] = ()
 
 
-LINE_SUFFIX = re.compile(r":L\d+(?:-L\d+)?$")
-SCHEME_OR_DRIVE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-
-
 def _invalid_request(field: str, reason: str) -> ValueError:
     return ValueError(f"INVALID_REQUEST: {field} {reason}")
-
-
-def _safe_relative_path(value: str) -> bool:
-    normalized = value.replace("\\", "/")
-    path = PurePosixPath(normalized)
-    return not (
-        not normalized
-        or path.is_absolute()
-        or SCHEME_OR_DRIVE.match(normalized)
-        or ".." in path.parts
-    )
 
 
 def _valid_evidence(item: object) -> bool:
@@ -68,11 +53,13 @@ def _valid_evidence(item: object) -> bool:
         if value.startswith(prefix):
             return bool(value[len(prefix) :].strip())
 
-    source = LINE_SUFFIX.sub("", value).replace("\\", "/")
-    if not _safe_relative_path(source):
+    # 文件证据与健康检查共用 stored_evidence_path：只接受相对的 `path` 或 `path:Lx[-Ly]`。
+    # 写入端若比读取端宽松，写进去的证据（如 `path:247-255`）检查读不出行号、还会被误报
+    # source_missing；非行号定位请写成 command:/human: 证据。
+    source = stored_evidence_path(value)
+    if source is None:
         return False
-    filename = PurePosixPath(source).name
-    return "/" in source or "." in filename
+    return "/" in source or "." in PurePosixPath(source).name
 
 
 def _enforce_write_intent_and_evidence(request: CaptureRequest) -> None:
@@ -90,7 +77,11 @@ def _enforce_write_intent_and_evidence(request: CaptureRequest) -> None:
             raise _invalid_request("evidence", "is required for Current knowledge")
     for item in request.evidence:
         if not _valid_evidence(item):
-            raise _invalid_request("evidence", f"is unclassified: {item!r}")
+            raise _invalid_request(
+                "evidence",
+                f"is unclassified: {item!r}; use a relative path, path:Lx or path:Lx-Ly, "
+                "or a test:, command:, human: or http(s) entry",
+            )
 
 
 def capture_knowledge(
@@ -98,8 +89,12 @@ def capture_knowledge(
     record: ProjectRecord,
     request: CaptureRequest,
     today: date,
+    source_root: Path | None = None,
 ) -> CaptureResult:
-    """Enforce the write gate, then persist through the schema-v2 entity path."""
+    """Enforce the write gate, then persist through the schema-v2 entity path.
+
+    ``source_root`` 是证据所在的业务仓库根，用于记录证据内容指纹。
+    """
     health_scope = request.scope
     if request.user_prohibits_write:
         return CaptureResult(
@@ -113,7 +108,7 @@ def capture_knowledge(
     _enforce_write_intent_and_evidence(request)
     from .knowledge_entity import capture_entity
 
-    result = capture_entity(root.expanduser().resolve(), record, request, today)
+    result = capture_entity(root.expanduser().resolve(), record, request, today, source_root)
     return CaptureResult(
         changed_paths=result.changed_paths,
         new_paths=result.new_paths,

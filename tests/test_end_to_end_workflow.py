@@ -168,12 +168,13 @@ class EndToEndWorkflowTest(unittest.TestCase):
             checked = self._run(base, "check", "--root", str(root), "--cwd", str(repo),
                                 "--today", "2026-07-22", "--source-root", str(repo),
                                 "--review-after-days", "1")
-            report = checked["report"]
-            self.assertIn("### Review Candidates", report)
-            self.assertIn("source_missing", report)
-            self.assertIn("order-cancellation-rules", report)
+            missing = {
+                item["knowledge_id"] for item in checked["findings"]["review_candidates"]
+                if item["reason"] == "source_missing"
+            }
+            self.assertIn("order-cancellation-rules", missing)
             # The file-backed entity's evidence exists, so it is not flagged missing.
-            self.assertNotIn("refund-nullpointer): source_missing", report)
+            self.assertNotIn("refund-nullpointer", missing)
 
             # 10. Invalid review window is rejected (F1 guard).
             self._run(base, "check", "--root", str(root), "--cwd", str(repo),

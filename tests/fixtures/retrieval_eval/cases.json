@@ -67,7 +67,7 @@
     {"id": "K12", "scenario": "功能：前端组件", "query": "OrderListTable.vue 分页", "must_hit": ["order-list-component"], "top1": "order-list-component"},
     {"id": "K13", "scenario": "功能：配置键", "query": "ratelimit.order.qps", "must_hit": ["ratelimit-config"], "top1": "ratelimit-config"},
     {"id": "K14", "scenario": "功能：英文短语", "query": "access token 有效期", "must_hit": ["auth-jwt"], "top1": "auth-jwt"},
-    {"id": "K15", "scenario": "功能：中文任务描述", "query": "大促前把订单接口限流调高", "must_hit": ["ratelimit-config"], "top1": "ratelimit-config", "status": "known_gap", "reason": "字段权重 12:4 压过 IDF：订单/接口命中干扰页标题"},
+    {"id": "K15", "scenario": "功能：中文任务描述", "query": "大促前把订单接口限流调高", "must_hit": ["ratelimit-config"], "top1": "ratelimit-config", "status": "pass", "reason": "BM25F fixed: saturation stops 订单/接口 in a distractor title from outranking the rare 限流"},
 
     {"id": "K20", "scenario": "部署：环境变量", "query": "ORDER_DB_URL", "must_hit": ["env-db-url"], "top1": "env-db-url"},
     {"id": "K21", "scenario": "部署：Nginx 参数", "query": "proxy_read_timeout", "must_hit": ["http-502-gateway"], "top1": "http-502-gateway"},
@@ -82,7 +82,7 @@
     {"id": "K42", "scenario": "兼容：版本号", "query": "2.3.0 426", "must_hit": ["version-compat"], "top1": "version-compat"},
 
     {"id": "K50", "scenario": "CI：job 名", "query": "unit-test job", "must_hit": ["ci-pipeline"], "top1": "ci-pipeline"},
-    {"id": "K51", "scenario": "CI：中文", "query": "lint 失败", "must_hit": ["ci-pipeline"], "top1": "ci-pipeline", "status": "known_gap", "reason": "字段权重 12:4 压过 IDF：失败命中干扰页标题"},
+    {"id": "K51", "scenario": "CI：中文", "query": "lint 失败", "must_hit": ["ci-pipeline"], "top1": "ci-pipeline", "status": "pass", "reason": "BM25F fixed: 失败 repeated across a distractor's fields saturates; matching both lint and 失败 wins"},
 
     {"id": "K60", "scenario": "评审：约定", "query": "handler 直接访问数据库", "must_hit": ["review-rule"], "top1": "review-rule"},
     {"id": "K61", "scenario": "评审：英文句子", "query": "how is the token refreshed", "must_hit": ["auth-jwt"], "top1": "auth-jwt"},
@@ -97,6 +97,10 @@
 
     {"id": "K90", "scenario": "中文自然语言：库存", "query": "用户反馈下单提示库存不足，帮我看看是哪里返回的", "must_hit": ["err-code-e1001"], "top1": "err-code-e1001"},
     {"id": "K91", "scenario": "中文自然语言：缓存", "query": "缓存什么时候失效", "must_hit": ["order-cache"], "top1": "order-cache"},
-    {"id": "K92", "scenario": "噪声：通用英文任务", "query": "fix the bug in order service", "must_not_hit": ["demo-bank-sample", "rid-format"]}
+    {"id": "K92", "scenario": "噪声：通用英文任务", "query": "fix the bug in order service", "must_not_hit": ["demo-bank-sample", "rid-format"]},
+
+    {"id": "R01", "scenario": "回归：中文子串碰撞", "query": "供应商 名单 需求", "must_hit": ["supplier-list-requirements"], "top1": "supplier-list-requirements"},
+    {"id": "R02", "scenario": "回归：长页词频堆积", "query": "结算 接口 超时 任务停止", "must_hit": ["settlement-timeout-stops-batch"], "top1": "settlement-timeout-stops-batch"},
+    {"id": "R03", "scenario": "回归：跨语言", "query": "首次注册后汇总不刷新", "must_hit": ["aggregate-refresh-on-registration"], "status": "known_gap", "reason": "Chinese query, English-only page: no shared token; lexical retrieval boundary"}
   ]
 }

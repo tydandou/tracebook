@@ -453,6 +453,10 @@ class HealthPersistenceTest(unittest.TestCase):
                 context.root,
                 context.record,
                 "pattern",
+                self._report(
+                    check_type="Deep",
+                    pending_confirmations=["check pending finding"],
+                ),
                 report,
                 date(2026, 7, 18),
             )
@@ -466,6 +470,9 @@ class HealthPersistenceTest(unittest.TestCase):
             self.assertEqual(1, state.missing_sources)
             self.assertEqual("High", state.risk_level)
             self.assertTrue(any("complete missing path" in issue for issue in state.issues))
+            # audit 不覆盖同时跑的 check 的结果，健康页取两者合集。
+            self.assertTrue(any("check pending finding" in issue for issue in state.issues))
+            self.assertEqual(date(2026, 7, 18), state.last_regular)
             self.assertIn("does not assert business truth", log.read_text(encoding="utf-8"))
             self.assertEqual((status, log), changed[:2])
 

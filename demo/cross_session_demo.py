@@ -142,8 +142,8 @@ def run_demo() -> dict[str, Any]:
             },
             "verification": {
                 "check_type": check["check_type"],
-                "broken_links": "### Broken Links\n\n- None" in check["report"],
-                "missing_sources": "### Missing Sources\n\n- None" in check["report"],
+                "broken_links": not check["findings"]["broken_links"],
+                "missing_sources": not check["findings"]["missing_sources"],
             },
             "session_2": {
                 "query": "refund retry timeout",

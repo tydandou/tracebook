@@ -18,6 +18,7 @@ from .storage import (
     atomic_write_bytes,
     atomic_write_text,
     confined_path,
+    confined_to_resolved_root,
     read_bytes_shared,
     sha256_bytes,
     sha256_file,
@@ -248,6 +249,10 @@ def _relative_path(
     operation: str,
     field: str,
 ) -> Path:
+    """把 manifest 中的相对 POSIX 路径还原到 ``base`` 下并做越界检查。
+
+    ``base`` 必须已经 resolve；同一个事务的所有条目共用一次根目录解析。
+    """
     if not isinstance(value, str) or not value:
         raise _failure(operation, f"Invalid {field} path in transaction manifest")
     relative = PurePosixPath(value)
@@ -257,7 +262,7 @@ def _relative_path(
             f"Manifest {field} path {value!r} is not a confined relative POSIX path",
             operation,
         )
-    return confined_path(base, base.joinpath(*relative.parts), operation=operation)
+    return confined_to_resolved_root(base, base.joinpath(*relative.parts), operation=operation)
 
 
 def _validated_updates(
@@ -266,6 +271,9 @@ def _validated_updates(
     manifest: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     operation = manifest["operation"]
+    # 根目录各解析一次，逐条目的越界检查复用；staged 目录的符号链接检查仍按原路径进行。
+    resolved_root = root.resolve()
+    resolved_transaction_dir = transaction_dir.resolve()
     staged_root = transaction_dir / "staged"
     resolved_staged_root = staged_root.resolve()
     if staged_root.is_symlink() or resolved_staged_root != staged_root:
@@ -291,7 +299,7 @@ def _validated_updates(
             raise _failure(operation, "Invalid staged hash in transaction manifest")
 
         target = _relative_path(
-            root,
+            resolved_root,
             update["target"],
             operation=operation,
             field="target",
@@ -304,7 +312,7 @@ def _validated_updates(
                 operation,
             )
         staged = _relative_path(
-            transaction_dir,
+            resolved_transaction_dir,
             update["staged"],
             operation=operation,
             field="staged",
@@ -406,13 +414,13 @@ def commit_updates(
     ordered: list[tuple[Path, str]] = []
     seen_targets: set[Path] = set()
     for target, content in updates.items():
-        confined_target = confined_path(resolved_root, target, operation=operation)
+        confined_target = confined_to_resolved_root(resolved_root, target, operation=operation)
         if confined_target in seen_targets:
             raise _failure(operation, f"Duplicate transaction target {confined_target}")
         seen_targets.add(confined_target)
         ordered.append((confined_target, content))
     final_paths = {
-        confined_path(resolved_root, target, operation=operation)
+        confined_to_resolved_root(resolved_root, target, operation=operation)
         for target in final_targets
     }
     if not final_paths <= seen_targets:

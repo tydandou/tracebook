@@ -90,18 +90,17 @@ class KnowledgeIndexEntryTest(unittest.TestCase):
             self.assertTrue(any("retry-policy.md" in e for e in entries), entries)
 
     def _entity_integrity(self, root: Path, repo: Path) -> str:
-        report = self._run(
+        issues = self._run(
             "check", "--root", str(root), "--cwd", str(repo), "--today", "2026-08-10",
-        )["report"]
-        start = report.find("### Schema-v2 Entity Integrity")
-        return report[start:start + 700] if start >= 0 else ""
+        )["findings"]["entity_issues"]
+        return "\n".join(issues)
 
     def test_check_reports_an_index_that_links_one_entity_twice(self) -> None:
         """`_duplicate_pages` skips index.md, so this needs its own signal."""
         with TemporaryDirectory() as temp:
             root, repo, index = self._fixture(Path(temp))
             self._capture(root, repo, "Timeout policy")
-            self.assertIn("- None", self._entity_integrity(root, repo))
+            self.assertEqual("", self._entity_integrity(root, repo))
 
             link = self._entries(index)[0].split("](", 1)[1].rstrip(")")
             index.write_text(
@@ -126,7 +125,7 @@ class KnowledgeIndexEntryTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            self.assertIn("- None", self._entity_integrity(root, repo))
+            self.assertEqual("", self._entity_integrity(root, repo))
 
     def test_check_stays_clean_once_the_duplicate_is_converged(self) -> None:
         with TemporaryDirectory() as temp:
@@ -142,7 +141,7 @@ class KnowledgeIndexEntryTest(unittest.TestCase):
 
             self._capture(root, repo, "Final title",
                           operation="revise", expected_version=1)
-            self.assertIn("- None", self._entity_integrity(root, repo))
+            self.assertEqual("", self._entity_integrity(root, repo))
 
     def test_a_write_converges_an_index_that_already_accumulated_duplicates(self) -> None:
         """Pre-existing duplicates for the touched link collapse to one entry."""

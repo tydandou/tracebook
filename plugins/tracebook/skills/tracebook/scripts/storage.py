@@ -11,7 +11,16 @@ from .errors import TracebookError
 
 
 def confined_path(root: Path, path: Path, *, operation: str) -> Path:
-    resolved_root = root.resolve()
+    return confined_to_resolved_root(root.resolve(), path, operation=operation)
+
+
+def confined_to_resolved_root(resolved_root: Path, path: Path, *, operation: str) -> Path:
+    """与 ``confined_path`` 相同的越界检查，但根目录由调用方事先 resolve 一次。
+
+    Windows 上每次 ``Path.resolve`` 都要打开句柄查询真实路径；事务对每个目标逐一
+    校验时反复解析同一个根，实测一次大项目写入有约 850 次这样的重复解析。
+    ``resolved_root`` 必须是 ``Path.resolve()`` 的结果，目标路径仍逐个解析。
+    """
     resolved_path = path.resolve()
     try:
         resolved_path.relative_to(resolved_root)

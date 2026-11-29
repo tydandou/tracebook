@@ -5,6 +5,106 @@ before the matching Git tag is published.
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-11-29
+
+### Upgrade notes
+
+- Run `migrate-evidence-fingerprints --apply` once per project. Until then,
+  existing knowledge is reported as `evidence_baseline_missing`.
+- Upgrade every client that writes to a shared knowledge root together: 4.0.x
+  drops the `evidence_fingerprints` line when it revises an entity.
+
+### Breaking changes
+
+- Evidence staleness is judged by content instead of file modification time.
+  `source_mtime_newer` is removed; checks report `evidence_content_changed`
+  (strong) and `evidence_line_shifted`, `source_content_changed`,
+  `evidence_baseline_missing` (advisory). Checked against Git history, 15% of
+  the 1145 items `source_mtime_newer` flagged had unchanged content, and 44% of
+  those with line ranges had only moved.
+- Changed cited lines are strong and raise the risk level to High. Advisory
+  candidates and `status: pending` entities no longer raise it: the
+  advisory count line is labelled `[Advisory]` instead of `[Medium]`, and
+  pending entities move to the new `findings.pending_entities`.
+  `Pending Confirmations`, and its Regular trigger at 10, count only standalone
+  `Pending` markers in non-entity pages. On one real root, Medium projects fell
+  from 10 to 4.
+- Event IDs include evidence fingerprints, so a retry of a request written by
+  4.0.x is not skipped: `create` reports that the entity exists and `revise`
+  writes a new version.
+- Capture rejects file evidence whose suffix is not `:Lx` or `:Lx-Ly`, such as
+  `path:247-255` or a full-width colon. Use a line range, or a `command:` or
+  `human:` entry for other locators. Revising an entity that still has such an
+  entry must rewrite it.
+- `check` returns structured `findings` only; the Markdown view stays on the
+  health page, and `audit` still returns `report`. With `--changed`,
+  `findings.review_candidates` lists only the changed pages' candidates, and the
+  new `review_candidate_counts` counts the project's candidates by reason.
+- `audit` `findings.missing_source_paths` covers only pages without schema-v2
+  frontmatter; missing schema-v2 evidence is `source_missing` in `check`.
+
+### Added
+
+- `migrate-evidence-fingerprints [--apply]` backfills fingerprints for one
+  project per call. It rebuilds each cited file as of the entity's `updated`
+  date and moves line ranges whose content only moved. It leaves items it
+  cannot attribute without a fingerprint and never edits a conclusion. On one
+  measured root it corrected 348 line ranges in 148 entities.
+- `capture --check` runs the post-write health check in the same call and
+  returns it as `check`. A failed check is `check.state: failed`; the write
+  still stands.
+- Strong review candidate `evidence_line_out_of_range` for evidence citing a
+  line past the file's end.
+- `omitted_entities` items include `title`.
+- `REFERENCE.md` and `REFERENCE.zh-CN.md` hold the runner commands, JSON fields,
+  transaction recovery and PowerShell support levels formerly in the READMEs.
+
+### Changed
+
+- Retrieval ranks with BM25F (title / evidence / body weights 3.0 / 2.5 / 1.0,
+  `k1=1.2`, `b=0.75`) instead of the 4.0.14 IDF sum, so a term repeated across
+  heavy fields no longer outranks a page that matches more distinct terms.
+  Admission, filters and budgets are unchanged; `score` values change.
+- The opening read is `preflight` plus `context-read-path`; root rules, index,
+  status and health pages are read on demand. `adaptive` returns 5 entities by
+  default instead of 10 (median response 17.8K to 10.4K characters). Runner
+  output is one line of compact JSON.
+- Closeout reverse-queries the files a task modified with `--evidence-path` and
+  moves cited line ranges that shifted. When a change alters a consumed
+  contract, it reads each directly related project once with the pre-change
+  identifier.
+- The health page and health log list strong candidates one per line and count
+  advisory ones by reason (38 measured pages: 275K to 43K characters).
+- A Deep-level `check` writes the complete health page and records a Regular
+  check. `audit` runs a full check under the same lock, writes the union of both
+  results, and reviews only the `## Current` section of current entities.
+- Wikilinks are no longer reported inside code, in health pages and logs, or in
+  entity History.
+- Document that a `Local` check persists nothing.
+- Document two ways to restore automatic Skill invocation behind gateways that
+  drop Claude Code's mid-conversation system message.
+
+### Performance
+
+- `check` no longer scans generated `health-logs/`, evidence owners are found by
+  walking parent directories, and repeated Git and path resolution is removed.
+  On the largest measured project, `check --changed` fell from about 8 s to 3 s
+  and `capture --check` from about 6.1 s to 4.9 s.
+
+### Fixed
+
+- On Windows, a stored `path:247-255` entry resolved as an NTFS alternate data
+  stream, so an existing file was reported as `source_missing`. It is now
+  reported as invalid Current file evidence.
+
+### Not Included
+
+- CJK substring collisions under character bigrams, cross-language matches,
+  synonym expansion and a persistent index.
+- Fingerprints cannot detect evidence that was already wrong when written.
+- Impact on consumers of a changed contract is a closeout rule, not a health
+  check.
+
 ## [4.0.14] - 2026-10-17
 
 ### Fixed

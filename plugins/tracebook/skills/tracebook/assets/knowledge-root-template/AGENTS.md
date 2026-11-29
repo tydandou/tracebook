@@ -11,20 +11,21 @@ knowledge, and reusable engineering patterns.
 
 ## Required Read Order
 
-For a business-project task, read in this order:
+For a business-project task:
 
 1. The current business repository's `AGENTS.md`, when present.
-2. This file.
-3. This root's `index.md` — the entry point to its six sections.
-4. `00-global/health/health-status.md` (scope overview).
-5. The current project path returned by the resolver, then its `index.md`.
-6. The current project `project-status.md`, then its full `health-status.md`,
-   including manual notes. Follow other scope `Details` links only for an
-   explicitly scoped task or global health review; the overview is not a new check.
-7. Run the Runner's `context-read-path --profile adaptive` with the task wording — step 2 of the
-   Skill's Quick Start. If `preflight` returned `blocked: true`, execute its
-   `required_action.argv` first, then return to this step.
-8. Only task-relevant authority pages returned by that command.
+2. Run the Runner's `preflight`, then `context-read-path --profile adaptive` with
+   the task wording — steps 1 and 2 of the Skill's Quick Start. If `preflight`
+   returned `blocked: true`, execute its `required_action.argv` first.
+3. Only task-relevant authority pages returned by that command.
+
+Read the rest on demand: this file before the first capture or when a rule is in
+question; this root's `index.md` or the project `index.md` when there is no
+concrete search key; the project `project-status.md` for recent changes; its
+full `health-status.md` (including manual notes) and
+`00-global/health/health-status.md` when the task concerns knowledge health.
+Follow other scope `Details` links only for an explicitly scoped task or global
+health review; the overview is not a new check.
 
 The opening read is not the only retrieval. When the work yields a new file path,
 identifier, or `knowledge_id`, query again; judging it useful is reason enough.

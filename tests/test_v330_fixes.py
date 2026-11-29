@@ -82,6 +82,24 @@ class EvidenceGateTest(unittest.TestCase):
                         self._v2_request(evidence=evidence)
                     )
 
+    def test_file_evidence_rejects_line_suffixes_health_checks_cannot_parse(self) -> None:
+        # 这些写法曾被接受写入，但健康检查读不出行号；Windows 还会把 `file:xxx`
+        # 当作备用数据流，存在性判断不可靠。拒绝时提示可用的写法。
+        for evidence in (
+            "src/order/status.ts:247-255",
+            "src/order/status.ts:17",
+            "src/order/status.ts:L1-L60,L300-L550",
+            "docs/requirements.xlsx:T1 sheet row 192-241",
+            "docs/spec.md:4.1 P3",
+            "logs/app.log：line 3",
+            "logs/server.log：2026-08-18 17:57:43",
+        ):
+            with self.subTest(evidence=evidence):
+                with self.assertRaisesRegex(ValueError, "path:Lx-Ly"):
+                    _enforce_write_intent_and_evidence(
+                        self._v2_request(evidence=(evidence,))
+                    )
+
     def test_capture_accepts_every_approved_evidence_form(self) -> None:
         approved = (
             "http://example.test/incidents/42",
@@ -93,6 +111,7 @@ class EvidenceGateTest(unittest.TestCase):
             r"src\order\status.ts:L20",
             "README.md",
             "generated/schema",
+            "./src/order/status.ts:L20",
         )
         for evidence in approved:
             with self.subTest(evidence=evidence):

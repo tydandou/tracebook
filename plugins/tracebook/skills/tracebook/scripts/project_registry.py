@@ -107,14 +107,15 @@ def _origin_remote_raw(repo: Path) -> str:
     return result.stdout.strip()
 
 
-def _origin_remote(repo: Path) -> str | None:
+def _origin_remote(repo: Path, raw: str | None = None) -> str | None:
     """Return the normalized origin remote, or None when absent/unsupported.
 
     An unsupported-but-present remote is treated as "no remote identity" so
     that read-only inspection never crashes; callers may surface a warning via
-    origin_remote_warning.
+    origin_remote_warning. ``raw`` 是调用方已读到的 ``remote.origin.url``（空字符串
+    表示没有 origin），给出时不再启动 git 子进程。
     """
-    value = _origin_remote_raw(repo)
+    value = _origin_remote_raw(repo) if raw is None else raw
     if not value:
         return None
     try:
@@ -667,15 +668,20 @@ def ensure_project_registration(
     repo: Path,
     *,
     resolved_repo: bool = False,
+    origin_url: str | None = None,
 ) -> tuple[ProjectRecord, bool]:
-    """Resolve or create a project and report whether it was newly registered."""
+    """Resolve or create a project and report whether it was newly registered.
+
+    ``origin_url`` 是调用方已读到的原始 origin 地址（空字符串表示没有）；给出时
+    复用它，不再查一次 git config。
+    """
     location = repo if resolved_repo else repository_root(repo)
     root, location = validate_external_root(knowledge_root, location)
     projects_root = root / "01-projects"
     if not projects_root.is_dir():
         raise ValueError(f"Knowledge root is missing {projects_root}")
     location_text, location_key = _canonical_location(location, registry=registry_path(root))
-    remote = _origin_remote(location)
+    remote = _origin_remote(location, origin_url)
     path = registry_path(root)
 
     with file_lock(root, "registry", operation="resolve"):

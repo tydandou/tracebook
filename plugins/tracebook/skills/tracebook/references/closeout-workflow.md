@@ -16,8 +16,21 @@ and health commands not run; it never replays capture.
 
 ## End-to-end sequence
 
-1. Finish the engineering task and evaluate each atomic knowledge item against
-   the write gate. Load the relevant writing rules before capture.
+1. Finish the engineering task. If it modified repository files, reverse-query
+   them once (`context-read-path --profile adaptive`, one `--evidence-path` per
+   file, no `--query`) and compare the matched Current entities with the diff;
+   a conclusion that no longer holds becomes a revise from its returned
+   `version`. Judge `omitted_entities` by their `title`; when
+   `omitted_samples_truncated` is true, repeat the lookup one file per call.
+   Evidence line ranges in a changed file must still point at what the
+   conclusion relies on; revise moved ranges even if the conclusion holds.
+   If the change altered a contract other services consume and `preflight`
+   lists related projects, also run one `context-read --project-id` per direct
+   relation with the pre-change identifier, and report the hits as possibly
+   affected consumer knowledge
+   ([cross-project reading rules](cross-project-reading-rules.md)).
+   Then evaluate each atomic knowledge item against the write gate.
+   Load the relevant writing rules before capture.
 2. Create or revise through capture with its ASCII request envelope. Check its
    exit code before treating stdout as a successful receipt.
 3. For a non-skipped write, show `user_summary` **verbatim in the next
@@ -25,9 +38,11 @@ and health commands not run; it never replays capture.
    not a substitute for the agent's message. Keep the receipt in memory across
    this message; do not capture again to recreate it or write a request file.
 4. Pass the receipt to the example. It validates the scope and path arrays,
-   runs check, then audit only if check returns Deep. Inspect its JSON and exit
-   code. Exit 0 means orchestration completed or no new write was made; it does
-   not mean there are no findings or that the knowledge is factually true.
+   reuses the inline check that `capture --check` completed (or runs check when
+   the receipt has none or it failed), then runs audit only if check returns
+   Deep. Inspect its JSON and exit code. Exit 0 means orchestration completed or
+   no new write was made; it does not mean there are no findings or that the
+   knowledge is factually true.
 5. Report write, warnings, check, audit and unresolved findings separately.
    Before the final reply, re-evaluate affected IDs if source, tests, commit,
    tag or release changed. Revise only material changes, then check again and
@@ -40,7 +55,7 @@ the task date. The existing Quick Start describes creating the request.
 
 ```bash
 CAPTURE_JSON=$(printf '%s' "$REQUEST_ENVELOPE" | python "$SKILL_DIR/scripts/tracebook_runner.py" \
-  capture --root "$ROOT" --cwd "$CWD" --request - --today "$TODAY")
+  capture --root "$ROOT" --cwd "$CWD" --request - --today "$TODAY" --check)
 CAPTURE_EXIT=$?
 # Stop on a nonzero CAPTURE_EXIT.
 ```
@@ -68,7 +83,7 @@ try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $OutputEncoding = [Console]::OutputEncoding
     $captureLines = & "$SKILL_DIR/scripts/New-TracebookRequestEnvelope.ps1" -Json $request |
-        python "$SKILL_DIR/scripts/tracebook_runner.py" capture --root $ROOT --cwd $CWD --request - --today $TODAY
+        python "$SKILL_DIR/scripts/tracebook_runner.py" capture --root $ROOT --cwd $CWD --request - --today $TODAY --check
     $captureExit = $LASTEXITCODE
     if ($captureExit -ne 0) { throw "capture failed: $captureLines" }
     $captureJson = $captureLines -join "`n"
@@ -110,6 +125,7 @@ not interpolate paths into `python -c` source. The example already does this.
 | Observation | Accurate conclusion / next action |
 | --- | --- |
 | `skipped_no_new_write` | No new write; no new health run. Prior health status is unknown, not newly verified. |
+| check `source: capture` | The check ran inside `capture --check` and was not repeated. |
 | capture `warnings` | Write committed; report cleanup warnings and continue checking. |
 | `receipt_transport` / `receipt_validation` | Check not run; recover the original receipt/coordinates. Do not repeat capture. |
 | JS parser / shell syntax error | Runner might never have started. Inspect the host's actual command and quoting first. |
@@ -124,3 +140,6 @@ No automatic retries, rollback, lifecycle changes, or authority-page repairs
 are performed. Fix the demonstrated layer, then run only the still-required
 health operation when safe. This example has no persistent missing-check
 ledger and cannot establish that an earlier skipped event was checked.
+A receipt's inline `check` with `state: failed` means the write is committed and
+its check did not complete; the example runs check again from the receipt, and
+capture is never replayed.

@@ -1,7 +1,9 @@
 """Executable closeout example: check an existing capture receipt, never capture.
 
-Read a UTF-8 JSON receipt (or the existing ASCII envelope) from stdin. Health
-commands may persist reports; failures never roll back or retry the prior write.
+Read a UTF-8 JSON receipt (or the existing ASCII envelope) from stdin. A receipt
+from `capture --check` whose inline check completed is reused as the check
+result; otherwise the check runs here. Health commands may persist reports;
+failures never roll back or retry the prior write.
 """
 from __future__ import annotations
 
@@ -49,6 +51,14 @@ def validate_receipt(receipt, root):
     warnings = receipt.get("warnings", [])
     if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
         raise ValueError("Invalid warnings")
+    inline = receipt.get("check")
+    if inline is not None:
+        if not isinstance(inline, dict) or inline.get("state") not in ("completed", "failed", "not_run"):
+            raise ValueError("Invalid inline check")
+        if inline["state"] == "completed" and (
+                not isinstance(inline.get("findings"), dict)
+                or inline.get("check_type") not in ("Local", "Light", "Regular", "Deep")):
+            raise ValueError("Incomplete inline check")
 
 
 def run_health(argv, timeout):
@@ -72,7 +82,7 @@ def run_health(argv, timeout):
         result["phase"] = "runner"
     elif (not isinstance(response, dict) or "error" in response
           or not isinstance(response.get("findings"), dict)
-          or not isinstance(response.get("report"), str)
+          or (argv[3] == "audit" and not isinstance(response.get("report"), str))
           or (argv[3] == "check" and response.get("check_type") not in
               ("Local", "Light", "Regular", "Deep"))):
         result.update(phase="response_contract", error="Incomplete health response")
@@ -108,11 +118,18 @@ def verify(receipt, *, root, cwd, today, timeout=120):
         return result
     common = ["--root", str(root), "--cwd", str(cwd), "--source-root", str(source_root),
               "--today", today, "--scope", receipt["health_scope"]]
-    argv = [sys.executable, "-B", str(SCRIPTS / "tracebook_runner.py"), "check", *common]
-    for key, flag in (("changed_paths", "--changed"), ("new_paths", "--new-path")):
-        for path in receipt[key]:
-            argv.extend((flag, path))
-    result["check"] = run_health(argv, timeout)
+    inline = receipt.get("check")
+    if isinstance(inline, dict) and inline.get("state") == "completed":
+        # `capture --check` already ran this exact check in the same call;
+        # running it again would count the same changed paths twice.
+        response = {key: value for key, value in inline.items() if key != "state"}
+        result["check"] = {"state": "completed", "source": "capture", "response": response}
+    else:
+        argv = [sys.executable, "-B", str(SCRIPTS / "tracebook_runner.py"), "check", *common]
+        for key, flag in (("changed_paths", "--changed"), ("new_paths", "--new-path")):
+            for path in receipt[key]:
+                argv.extend((flag, path))
+        result["check"] = run_health(argv, timeout)
     if result["check"]["state"] != "completed":
         return result
     if result["check"]["response"]["check_type"] == "Deep":

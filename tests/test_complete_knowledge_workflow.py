@@ -276,8 +276,10 @@ class CompleteKnowledgeWorkflowTest(unittest.TestCase):
                     self.assertEqual("Light", checked["findings"]["check_type"])
                     self.assertEqual([], checked["findings"]["entity_issues"])
                     self.assertEqual([], checked["findings"]["missing_sources"])
-                    self.assertIn("## Knowledge Health Check", checked["report"])
-            self.assertTrue(project_check["findings"]["pending_confirmations"])
+                    self.assertNotIn("report", checked)
+            # pending 实体是生命周期状态：单独列出，不算待确认标记。
+            self.assertTrue(project_check["findings"]["pending_entities"])
+            self.assertEqual([], project_check["findings"]["pending_confirmations"])
 
             project_read = self._run(
                 base,

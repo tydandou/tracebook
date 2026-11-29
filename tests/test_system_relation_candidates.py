@@ -49,15 +49,14 @@ class SystemRelationCandidateTest(unittest.TestCase):
         )
 
     def _candidates(self, root: Path, repo: Path) -> list[str]:
-        report = self._run(
+        candidates = self._run(
             "check", "--root", str(root), "--cwd", str(repo),
             "--source-root", str(repo), "--today", "2026-08-10",
-        )["report"]
-        start = report.find("### Review Candidates")
-        section = report[start:] if start >= 0 else ""
+        )["findings"]["review_candidates"]
         return [
-            line for line in section.splitlines()
-            if "system_relation_candidate" in line
+            f"[{item['severity']}] {item['path']} ({item['knowledge_id']}): {item['reason']} - {item['detail']}"
+            for item in candidates
+            if item["reason"] == "system_relation_candidate"
         ]
 
     def _fixture(self, base: Path) -> tuple[Path, Path, Path, dict]:
